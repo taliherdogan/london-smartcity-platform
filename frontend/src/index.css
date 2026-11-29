@@ -38,8 +38,198 @@
   will-change: transform, opacity;
 }
 
+@keyframes anomalyCardEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.anomaly-card-enter {
+  animation: anomalyCardEnter 0.35s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes anomalyBarFlow {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
+.anomaly-bar-shimmer {
+  position: absolute;
+  inset: 0;
+  width: 50%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.45) 50%,
+    transparent 100%
+  );
+  animation: anomalyBarFlow 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+@keyframes anomalyArrowDown {
+  0%, 100% {
+    transform: translate(0, 0);
+  }
+  50% {
+    transform: translate(1.5px, 1.5px);
+  }
+}
+
+@keyframes anomalyArrowUp {
+  0%, 100% {
+    transform: translate(0, 0);
+  }
+  50% {
+    transform: translate(1.5px, -1.5px);
+  }
+}
+
+.anomaly-arrow-down {
+  animation: anomalyArrowDown 1.8s ease-in-out infinite;
+}
+
+.anomaly-arrow-up {
+  animation: anomalyArrowUp 1.8s ease-in-out infinite;
+}
+
+@keyframes anomalyIconBreathe {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+.anomaly-icon-breathe {
+  animation: anomalyIconBreathe 2.8s ease-in-out infinite;
+}
+
+@keyframes anomalyValueFlash {
+  0% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.anomaly-value-flash {
+  animation: anomalyValueFlash 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes anomalyGlowAmber {
+  0%, 100% {
+    box-shadow: 0 1px 2px 0 rgba(245, 158, 11, 0.08), 0 0 0 0 rgba(245, 158, 11, 0);
+  }
+  50% {
+    box-shadow: 0 4px 12px -2px rgba(245, 158, 11, 0.16), 0 0 0 1px rgba(245, 158, 11, 0.18);
+  }
+}
+
+@keyframes anomalyGlowRose {
+  0%, 100% {
+    box-shadow: 0 1px 2px 0 rgba(244, 63, 94, 0.1), 0 0 0 0 rgba(244, 63, 94, 0);
+  }
+  50% {
+    box-shadow: 0 4px 14px -2px rgba(244, 63, 94, 0.2), 0 0 0 1px rgba(244, 63, 94, 0.22);
+  }
+}
+
+@keyframes anomalyGlowIndigo {
+  0%, 100% {
+    box-shadow: 0 1px 2px 0 rgba(99, 102, 241, 0.1), 0 0 0 0 rgba(99, 102, 241, 0);
+  }
+  50% {
+    box-shadow: 0 4px 14px -2px rgba(99, 102, 241, 0.18), 0 0 0 1px rgba(99, 102, 241, 0.2);
+  }
+}
+
+.anomaly-live-amber {
+  animation: anomalyGlowAmber 3.2s ease-in-out infinite;
+}
+
+.anomaly-live-rose {
+  animation: anomalyGlowRose 2.4s ease-in-out infinite;
+}
+
+.anomaly-live-indigo {
+  animation: anomalyGlowIndigo 2.8s ease-in-out infinite;
+}
+
+@keyframes anomalyBarGrow {
+  0% {
+    transform: scaleX(0);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+.anomaly-bar-grow {
+  transform-origin: left center;
+  animation: anomalyBarGrow 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anomaly-bar-shimmer-calm {
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.35) 50%,
+    transparent 100%
+  );
+  animation: anomalyBarFlow 3.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+@keyframes anomalyCheckPop {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.4;
+  }
+  60% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.anomaly-check-pop {
+  animation: anomalyCheckPop 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .live-ping {
+  .live-ping,
+  .anomaly-card-enter,
+  .anomaly-bar-shimmer,
+  .anomaly-bar-shimmer-calm,
+  .anomaly-bar-grow,
+  .anomaly-check-pop,
+  .anomaly-arrow-down,
+  .anomaly-arrow-up,
+  .anomaly-icon-breathe,
+  .anomaly-value-flash,
+  .anomaly-live-amber,
+  .anomaly-live-rose,
+  .anomaly-live-indigo {
     animation: none;
   }
 }

@@ -7,6 +7,7 @@ storage statistics from `SmartCityDB`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections import defaultdict
@@ -372,6 +373,7 @@ def query_saved_alerts(
     domain: str | None = None,
     district_id: str | None = None,
     severity: str | None = None,
+    status: str | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
     """Return permanently archived anomaly alerts from MSSQL."""
@@ -390,6 +392,9 @@ def query_saved_alerts(
     if severity:
         clauses.append("seviye = %s")
         params.append(severity)
+    if status:
+        clauses.append("durum = %s")
+        params.append(status)
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = None
@@ -415,7 +420,17 @@ def query_saved_alerts(
                     referans_deger AS baseline_value,
                     esik_etiketi AS threshold_label,
                     aciklama AS message,
-                    test_enjekte AS injected
+                    test_enjekte AS injected,
+                    durum AS status,
+                    baslangic_zamani_utc AS started_at,
+                    bitis_zamani_utc AS resolved_at,
+                    sure_sn AS duration_sec,
+                    pik_deger AS peak_value,
+                    tekrar_sayisi AS occurrence_count,
+                    gruplu AS is_grouped,
+                    etkilenen_bolge_sayisi AS affected_count,
+                    iliskili_alanlar_json AS related_domains_json,
+                    etkilenen_bolgeler_json AS affected_districts_json
                 FROM dbo.anomali_uyarilari
                 {where_sql}
                 ORDER BY kayit_zamani_utc DESC, id DESC
@@ -425,10 +440,29 @@ def query_saved_alerts(
             rows: list[dict[str, Any]] = []
             for r in cur.fetchall() or []:
                 item = dict(r)
-                for ts_col in ("recorded_at", "london_time"):
+                for ts_col in ("recorded_at", "london_time", "started_at", "resolved_at"):
                     if isinstance(item.get(ts_col), datetime):
                         item[ts_col] = item[ts_col].isoformat()
                 item["injected"] = bool(item.get("injected"))
+                item["is_grouped"] = bool(item.get("is_grouped"))
+                item["status"] = str(item.get("status") or "resolved")
+                item["duration_sec"] = int(item.get("duration_sec") or 0)
+                item["occurrence_count"] = int(item.get("occurrence_count") or 1)
+                item["affected_count"] = int(item.get("affected_count") or 1)
+                for src_k, dst_k in (
+                    ("related_domains_json", "related_domains"),
+                    ("affected_districts_json", "affected_districts"),
+                ):
+                    raw_j = item.pop(src_k, None)
+                    parsed_list: list[str] = []
+                    if isinstance(raw_j, str) and raw_j:
+                        try:
+                            val_j = json.loads(raw_j)
+                            if isinstance(val_j, list):
+                                parsed_list = [str(x) for x in val_j]
+                        except Exception:
+                            pass
+                    item[dst_k] = parsed_list
                 rows.append(item)
             return rows
     except Exception as exc:

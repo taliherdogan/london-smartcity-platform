@@ -43,6 +43,7 @@ from pyspark.sql.types import (
     StructType,
 )
 
+from anomaly_engine import AnomalyEngine
 from mssql_sink import MSSQLSink
 
 logging.basicConfig(
@@ -247,6 +248,7 @@ LATEST_DOMAIN_DISTRICT_METRICS: dict[str, dict[str, dict[str, Any]]] = {
 }
 LAST_ALERT_AT: dict[tuple[str, str], float] = {}
 ALERT_COOLDOWN_SEC = 90.0
+ANOMALY_ENGINE = AnomalyEngine()
 CUMULATIVE_EVENTS = 0
 CUMULATIVE_ALERTS = 0
 LAST_BATCH_WALL = time.monotonic()
@@ -624,6 +626,7 @@ def main() -> None:
     try:
         if RESET_STATE_ON_START:
             r.delete(REDIS_ALERTS_KEY, REDIS_STATE_SNAPSHOT_KEY)
+            ANOMALY_ENGINE.reset()
         else:
             global CUMULATIVE_EVENTS, CUMULATIVE_ALERTS
             restored_from_redis = False
@@ -633,12 +636,14 @@ def main() -> None:
                 CUMULATIVE_EVENTS = max(0, int(saved.get("cumulative_events", 0)))
                 CUMULATIVE_ALERTS = max(0, int(saved.get("cumulative_alerts", 0)))
                 _apply_saved_window_history(saved.get("window_history", {}))
+                ANOMALY_ENGINE.restore_state(saved_state=saved.get("anomaly_engine"))
                 restored_from_redis = True
                 logger.info(
-                    "Restored Spark state from Redis | events=%d | alerts=%d | windows=%d",
+                    "Restored Spark state from Redis | events=%d | alerts=%d | windows=%d | active_incidents=%d",
                     CUMULATIVE_EVENTS,
                     CUMULATIVE_ALERTS,
                     len(WINDOW_HISTORY),
+                    len(ANOMALY_ENGINE.active_incidents),
                 )
 
             if mssql_ready:
@@ -652,6 +657,8 @@ def main() -> None:
                         CUMULATIVE_ALERTS = db_alerts
                     if not restored_from_redis:
                         _apply_saved_window_history(db_state.get("window_history", {}))
+                    if not ANOMALY_ENGINE.active_incidents and not ANOMALY_ENGINE.resolved_history:
+                        ANOMALY_ENGINE.restore_state(recent_alerts=db_state.get("recent_alerts"))
 
                     # Repopulate Redis hot lists if Redis was freshly recreated
                     pipe_restore = r.pipeline()
@@ -824,7 +831,8 @@ def main() -> None:
                     domains_summary[d] = summary
 
             districts_map: dict[str, dict[str, Any]] = {}
-            new_alerts: list[dict[str, Any]] = []
+            raw_hits: list[dict[str, Any]] = []
+            observed_keys: set[tuple[str, str]] = set()
             ts_iso = datetime.now(timezone.utc).isoformat()
 
             for row in district_rows:
@@ -832,6 +840,7 @@ def main() -> None:
                 dom = row["domain"]
                 if did not in districts_by_id or dom not in VALID_DOMAINS:
                     continue
+                observed_keys.add((did, dom))
                 dmeta_row = districts_by_id[did]
                 dname = dmeta_row["district_name"]
                 ztype = dmeta_row.get("zone_type", "urban")
@@ -939,34 +948,31 @@ def main() -> None:
                     if SEVERITY_ORDER.get(severity, 0) > SEVERITY_ORDER.get(prev_sev, 0):
                         districts_map[did]["status"] = severity
 
-                    cooldown_key = (did, dom)
-                    now_wall = time.monotonic()
-                    last_sent = LAST_ALERT_AT.get(cooldown_key, 0.0)
-                    if bool(row["has_injected"]) or (now_wall - last_sent >= ALERT_COOLDOWN_SEC):
-                        if len(LAST_ALERT_AT) < MAX_STATE_KEYS or cooldown_key in LAST_ALERT_AT:
-                            LAST_ALERT_AT[cooldown_key] = now_wall
-                        CUMULATIVE_ALERTS += 1
-                        new_alerts.append(
-                            {
-                                "alert_id": uuid.uuid4().hex[:10],
-                                "timestamp": ts_iso,
-                                "district_id": did,
-                                "district_name": dname,
-                                "domain": dom,
-                                "metric_label": metric_label,
-                                "unit": unit,
-                                "severity": severity,
-                                "method": method,
-                                "z_score": z_val,
-                                "value": measured_val,
-                                "baseline_value": chosen_baseline,
-                                "baseline_label": baseline_label,
-                                "direction": direction,
-                                "threshold_label": thresh_label,
-                                "message": thresh_reason,
-                                "injected": bool(row["has_injected"]),
-                            }
-                        )
+                    raw_hits.append(
+                        {
+                            "district_id": did,
+                            "district_name": dname,
+                            "domain": dom,
+                            "metric_label": metric_label,
+                            "unit": unit,
+                            "severity": severity,
+                            "method": method,
+                            "z_score": z_val,
+                            "value": measured_val,
+                            "baseline_value": chosen_baseline,
+                            "baseline_label": baseline_label,
+                            "direction": direction,
+                            "threshold_label": thresh_label,
+                            "message": thresh_reason,
+                            "injected": bool(row["has_injected"]),
+                        }
+                    )
+
+            engine_res = ANOMALY_ENGINE.process_batch_hits(raw_hits, observed_keys, ts_iso)
+            CUMULATIVE_ALERTS += int(engine_res["opened_count"])
+            new_alerts: list[dict[str, Any]] = engine_res["changed_alerts"]
+            feed_alerts: list[dict[str, Any]] = engine_res["feed_alerts"]
+            alert_summary: dict[str, Any] = engine_res["alert_summary"]
 
             batch_proc_ms = round((time.monotonic() - batch_start) * 1000.0, 1)
             throughput_eps = round(row_count / elapsed_since_last, 1)
@@ -1033,8 +1039,9 @@ def main() -> None:
                 pipe = r.pipeline()
                 pipe.rpush(REDIS_TIMESERIES_KEY, json.dumps(ts_point))
                 pipe.ltrim(REDIS_TIMESERIES_KEY, -60, -1)
-                for al in new_alerts[:6]:
-                    pipe.lpush(REDIS_ALERTS_KEY, json.dumps(al))
+                pipe.delete(REDIS_ALERTS_KEY)
+                for al in feed_alerts:
+                    pipe.rpush(REDIS_ALERTS_KEY, json.dumps(al))
                 pipe.ltrim(REDIS_ALERTS_KEY, 0, 39)
 
                 pipe.set(
@@ -1065,6 +1072,7 @@ def main() -> None:
                             "window_history": {
                                 f"{k[0]}|{k[1]}": list(v) for k, v in WINDOW_HISTORY.items()
                             },
+                            "anomaly_engine": ANOMALY_ENGINE.export_state(),
                         },
                         separators=(",", ":"),
                     ),
@@ -1072,12 +1080,11 @@ def main() -> None:
                 )
                 pipe.execute()
 
-                raw_alerts = r.lrange(REDIS_ALERTS_KEY, 0, 24)
                 raw_ts = r.lrange(REDIS_TIMESERIES_KEY, -40, -1)
                 recent_alerts = [
                     al
-                    for al in (json.loads(x) for x in (raw_alerts if isinstance(raw_alerts, list) else []))
-                    if al.get("district_id") in districts_by_id
+                    for al in feed_alerts
+                    if al.get("district_id") == "london_wide" or al.get("district_id") in districts_by_id
                 ]
                 timeseries = [json.loads(x) for x in (raw_ts if isinstance(raw_ts, list) else [])]
                 # Merge batch updates into bounded latest per-district state so all 32 regions stay present
@@ -1126,7 +1133,8 @@ def main() -> None:
                     "performance": perf_snapshot,
                     "timeseries": timeseries,
                     "alerts": recent_alerts,
-                    "new_alerts": new_alerts[:6],
+                    "new_alerts": new_alerts[:12],
+                    "alert_summary": alert_summary,
                 }
 
                 encoded = json.dumps(live_payload, separators=(",", ":"))

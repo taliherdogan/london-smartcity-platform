@@ -6,8 +6,10 @@ import LiveCharts from './components/LiveCharts'
 import AnomalyFeed from './components/AnomalyFeed'
 import DistrictView from './components/DistrictView'
 import HistoryView from './components/HistoryView'
+import InfoTooltip from './components/InfoTooltip'
 import { useLiveStream } from './hooks/useLiveStream'
 import { formatInt } from './utils/format'
+import { TELEMETRY_INFO_NOTES } from './utils/metricNotes'
 
 const TelemetryStrip = memo(function TelemetryStrip({ perf }) {
   return (
@@ -17,7 +19,10 @@ const TelemetryStrip = memo(function TelemetryStrip({ perf }) {
           <Activity className="h-4 w-4" />
         </span>
         <div>
-          <div className="text-[11px] font-semibold text-slate-400">Anlık Veri Akışı</div>
+          <div className="flex items-center gap-1 text-[11px] font-semibold text-slate-400">
+            <span>Anlık Veri Akışı</span>
+            <InfoTooltip {...TELEMETRY_INFO_NOTES.throughput} />
+          </div>
           <div className="font-mono text-base font-extrabold text-slate-900 tabular-nums">
             {perf.throughput_eps ?? '—'} <span className="text-xs font-medium text-slate-400">kayıt/sn</span>
           </div>
@@ -29,7 +34,10 @@ const TelemetryStrip = memo(function TelemetryStrip({ perf }) {
           <Clock className="h-4 w-4" />
         </span>
         <div>
-          <div className="text-[11px] font-semibold text-slate-400">Ortalama Yanıt Süresi</div>
+          <div className="flex items-center gap-1 text-[11px] font-semibold text-slate-400">
+            <span>Ortalama Yanıt Süresi</span>
+            <InfoTooltip {...TELEMETRY_INFO_NOTES.latency} />
+          </div>
           <div className="font-mono text-base font-extrabold text-slate-900 tabular-nums">
             {perf.p50_latency_ms ?? '—'}{' '}
             <span className="text-xs font-medium text-slate-400">ms</span>
@@ -44,6 +52,7 @@ const TelemetryStrip = memo(function TelemetryStrip({ perf }) {
         <div>
           <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
             <span>Veri İşleme Süresi</span>
+            <InfoTooltip {...TELEMETRY_INFO_NOTES.sparkBatch} />
             {perf.backpressure_status && (
               <span
                 className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold ${
@@ -78,7 +87,10 @@ const TelemetryStrip = memo(function TelemetryStrip({ perf }) {
           <Layers className="h-4 w-4" />
         </span>
         <div>
-          <div className="text-[11px] font-semibold text-slate-400">Toplam İşlenen Kayıt</div>
+          <div className="flex items-center gap-1 text-[11px] font-semibold text-slate-400">
+            <span>Toplam İşlenen Kayıt</span>
+            <InfoTooltip {...TELEMETRY_INFO_NOTES.cumulativeEvents} />
+          </div>
           <div className="font-mono text-base font-extrabold text-slate-900 tabular-nums">
             {perf.cumulative_events ? formatInt(perf.cumulative_events) : '—'}
           </div>
@@ -157,6 +169,7 @@ export default function App() {
               <div className="lg:col-span-4">
                 <AnomalyFeed
                   alerts={liveState?.alerts}
+                  alertSummary={liveState?.alert_summary}
                   cumulativeAlerts={perf.cumulative_alerts}
                   isOffline={isOffline}
                 />

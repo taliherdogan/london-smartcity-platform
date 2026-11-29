@@ -1,6 +1,8 @@
 import React, { memo } from 'react'
 import { Car, CloudSun, Droplets, Gauge, Leaf, Route, Wind, Zap } from 'lucide-react'
 import { formatInt } from '../utils/format'
+import { DOMAIN_INFO_NOTES } from '../utils/metricNotes'
+import InfoTooltip from './InfoTooltip'
 
 function getTrafficStatus(speed) {
   if (speed == null) return { label: 'Bekleniyor', badge: 'bg-slate-100 text-slate-500', bar: 'bg-slate-300', pct: 0 }
@@ -113,12 +115,12 @@ const CARD_META = [
       return [
         {
           text: `İnce Toz: ${sec.pm2_5 != null ? Number(sec.pm2_5).toFixed(1) : '—'}`,
-          title: 'Havadaki ince partikül yoğunluğu',
+          title: 'PM2.5 (µg/m³) — Havadaki ince partikül yoğunluğu',
           tone: 'bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-100',
         },
         {
           text: `Toz Oranı: ${sec.pm10 != null ? Number(sec.pm10).toFixed(1) : '—'}`,
-          title: 'Havadaki genel toz yoğunluğu',
+          title: 'PM10 (µg/m³) — Havadaki genel toz yoğunluğu',
           tone: 'bg-slate-100/90 text-slate-700 ring-1 ring-slate-200/60',
         },
       ]
@@ -166,6 +168,7 @@ function KpiCards({ domains = {}, sources = {}, isOffline = false }) {
         const val = data?.avg_value
         const status = card.getStatus(val)
         const chips = card.getChips(data)
+        const infoNote = DOMAIN_INFO_NOTES[card.key]
 
         const isWarning =
           (card.key === 'air_quality' && val > 60) ||
@@ -200,7 +203,19 @@ function KpiCards({ domains = {}, sources = {}, isOffline = false }) {
                   <Icon className="h-5 w-5" />
                 </span>
                 <div className="min-w-0">
-                  <div className="truncate text-sm font-extrabold text-slate-900">{card.title}</div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-sm font-extrabold text-slate-900">
+                      {card.title}
+                    </span>
+                    {infoNote && (
+                      <InfoTooltip
+                        title={infoNote.title}
+                        description={infoNote.description}
+                        scale={infoNote.scale}
+                        details={infoNote.details}
+                      />
+                    )}
+                  </div>
                   <div
                     title={card.providerShort}
                     className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-semibold text-slate-400"

@@ -1,0 +1,583 @@
+"""Stateful Real-Time Anomaly Engine for Greater London Smart City Streaming.
+
+Capabilities:
+1. Incident Lifecycle Management:
+   - Tracks active anomalies per (district, domain), city-wide group, or composite rule.
+   - Updates duration, peak value, peak Z-score, occurrence count, and severity escalation
+     in place instead of spamming duplicate alert cards.
+   - Auto-resolves incidents after N consecutive normal batches (hysteresis) or staleness.
+2. Alert Storm Aggregation (City-Wide Grouping):
+   - When >= STORM_THRESHOLD_DISTRICTS boroughs trigger simultaneously in the same domain,
+     consolidates them into a single "Londra Geneli" grouped incident so alert storms never
+     flood the feed or get dropped.
+3. Cross-Domain Composite Correlation:
+   - Detects simultaneous multi-domain degradation within the same borough:
+     * weather + traffic -> Weather-Induced Traffic Disruption
+     * traffic + air_quality -> Traffic-Driven Air Pollution Surge
+     * weather + energy -> Weather-Driven Grid Load Spike
+     * 3+ domains -> Multi-Infrastructure Stress
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections import deque
+from datetime import datetime, timezone
+from typing import Any
+
+SEVERITY_ORDER: dict[str, int] = {"normal": 0, "info": 0, "warning": 1, "critical": 2}
+DOMAIN_LABELS_TR: dict[str, str] = {
+    "traffic": "Trafik",
+    "weather": "Hava Durumu",
+    "air_quality": "Hava Kalitesi",
+    "energy": "Enerji",
+    "composite": "Bileşik Olay",
+}
+
+DEFAULT_STORM_THRESHOLD = max(2, int(os.getenv("ANOMALY_STORM_THRESHOLD", "4")))
+DEFAULT_RESOLVE_GRACE_BATCHES = max(1, int(os.getenv("ANOMALY_RESOLVE_GRACE_BATCHES", "3")))
+DEFAULT_STALE_TIMEOUT_SEC = float(os.getenv("ANOMALY_STALE_TIMEOUT_SEC", "180.0"))
+MAX_ACTIVE_INCIDENTS = 160
+MAX_RESOLVED_HISTORY = 40
+FEED_LIMIT = 40
+
+
+def _parse_iso_epoch(ts_iso: str) -> float:
+    cleaned = ts_iso.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return datetime.now(timezone.utc).timestamp()
+
+
+def _is_more_extreme(new_val: float, current_peak: float, direction: str) -> bool:
+    if direction == "low":
+        return new_val < current_peak
+    return new_val > current_peak
+
+
+def _public_incident(inc: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean JSON-serializable copy without internal tracking fields."""
+    return {k: v for k, v in inc.items() if not k.startswith("_")}
+
+
+class AnomalyEngine:
+    """Bounded, stateful incident manager for Spark micro-batch anomaly hits."""
+
+    def __init__(
+        self,
+        *,
+        storm_threshold: int = DEFAULT_STORM_THRESHOLD,
+        resolve_grace_batches: int = DEFAULT_RESOLVE_GRACE_BATCHES,
+        stale_timeout_sec: float = DEFAULT_STALE_TIMEOUT_SEC,
+        feed_limit: int = FEED_LIMIT,
+    ) -> None:
+        self.storm_threshold = max(2, int(storm_threshold))
+        self.resolve_grace_batches = max(1, int(resolve_grace_batches))
+        self.stale_timeout_sec = max(15.0, float(stale_timeout_sec))
+        self.feed_limit = max(5, int(feed_limit))
+
+        self.active_incidents: dict[str, dict[str, Any]] = {}
+        self.resolved_history: deque[dict[str, Any]] = deque(maxlen=MAX_RESOLVED_HISTORY)
+
+    def reset(self) -> None:
+        self.active_incidents.clear()
+        self.resolved_history.clear()
+
+    def export_state(self) -> dict[str, Any]:
+        """Export bounded state for Redis / MSSQL persistence across restarts."""
+        return {
+            "active_incidents": {
+                key: dict(val) for key, val in list(self.active_incidents.items())[:MAX_ACTIVE_INCIDENTS]
+            },
+            "resolved_history": list(self.resolved_history)[:MAX_RESOLVED_HISTORY],
+        }
+
+    def restore_state(
+        self,
+        saved_state: dict[str, Any] | None = None,
+        recent_alerts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Restore active & resolved incidents from saved snapshot or MSSQL recent alerts."""
+        if isinstance(saved_state, dict):
+            saved_active = saved_state.get("active_incidents")
+            if isinstance(saved_active, dict):
+                for key, inc in list(saved_active.items())[:MAX_ACTIVE_INCIDENTS]:
+                    if isinstance(inc, dict) and inc.get("alert_id"):
+                        if inc.get("is_grouped") or inc.get("district_id") == "london_wide":
+                            continue
+                        restored = dict(inc)
+                        restored.setdefault("status", "active")
+                        restored.setdefault("_normal_streak", 0)
+                        restored.setdefault("_started_epoch", _parse_iso_epoch(str(restored.get("started_at") or restored.get("timestamp") or "")))
+                        restored.setdefault("_last_seen_epoch", _parse_iso_epoch(str(restored.get("last_seen_at") or restored.get("timestamp") or "")))
+                        self.active_incidents[str(key)] = restored
+
+            saved_resolved = saved_state.get("resolved_history")
+            if isinstance(saved_resolved, list):
+                for inc in saved_resolved[:MAX_RESOLVED_HISTORY]:
+                    if isinstance(inc, dict) and inc.get("alert_id"):
+                        if inc.get("is_grouped") or inc.get("district_id") == "london_wide":
+                            continue
+                        self.resolved_history.append(_public_incident(inc))
+
+        if not self.active_incidents and not self.resolved_history and recent_alerts:
+            for al in recent_alerts[:MAX_RESOLVED_HISTORY]:
+                if not isinstance(al, dict) or not al.get("alert_id"):
+                    continue
+                if al.get("is_grouped") or al.get("district_id") == "london_wide":
+                    continue
+                item = _public_incident(al)
+                item.setdefault("status", "resolved")
+                item.setdefault("started_at", item.get("timestamp"))
+                item.setdefault("last_seen_at", item.get("timestamp"))
+                item.setdefault("duration_sec", 0)
+                item.setdefault("peak_value", item.get("value"))
+                item.setdefault("occurrence_count", 1)
+                item.setdefault("is_grouped", False)
+                item.setdefault("affected_count", 1)
+                item.setdefault("related_domains", [])
+                item.setdefault("affected_districts", [])
+                if item["status"] == "active":
+                    key = self._key_from_alert(item)
+                    if len(self.active_incidents) < MAX_ACTIVE_INCIDENTS:
+                        item["_normal_streak"] = 0
+                        item["_started_epoch"] = _parse_iso_epoch(str(item["started_at"]))
+                        item["_last_seen_epoch"] = _parse_iso_epoch(str(item["last_seen_at"]))
+                        self.active_incidents[key] = item
+                else:
+                    self.resolved_history.append(item)
+
+    @staticmethod
+    def _key_from_alert(al: dict[str, Any]) -> str:
+        if al.get("is_grouped"):
+            return f"london_wide|{al.get('domain', 'unknown')}"
+        if al.get("domain") == "composite":
+            rule = al.get("correlation_rule") or "composite"
+            return f"{al.get('district_id', 'unknown')}|composite:{rule}"
+        return f"{al.get('district_id', 'unknown')}|{al.get('domain', 'unknown')}"
+
+    def _build_grouped_candidate(self, domain: str, hits: list[dict[str, Any]]) -> dict[str, Any]:
+        """Aggregate >= storm_threshold borough hits in the same domain into one city-wide incident."""
+        def _rank(h: dict[str, Any]) -> tuple[int, float]:
+            return (SEVERITY_ORDER.get(str(h.get("severity", "warning")), 1), abs(float(h.get("z_score") or 0.0)))
+
+        rep = max(hits, key=_rank)
+        seen_names: list[str] = []
+        seen_ids: set[str] = set()
+        for h in sorted(hits, key=_rank, reverse=True):
+            did = str(h["district_id"])
+            if did not in seen_ids:
+                seen_ids.add(did)
+                seen_names.append(str(h["district_name"]))
+
+        count = len(seen_names)
+        dom_label = DOMAIN_LABELS_TR.get(domain, domain)
+        unit = str(rep.get("unit") or "")
+        val = rep.get("value")
+        val_str = f"{val:.0f}" if domain in ("air_quality", "energy") and isinstance(val, (int, float)) else f"{val}"
+        preview = ", ".join(seen_names[:3])
+        extra = f" +{count - 3} bölge" if count > 3 else ""
+
+        methods = {str(h.get("method") or "") for h in hits if h.get("method")}
+        if len(methods) > 1 or any("Hibrit" in m for m in methods):
+            method = "Şehir Geneli Kümeleme (Hibrit)"
+        else:
+            base_m = next(iter(methods), "Eşik Kuralı")
+            method = f"Şehir Geneli Kümeleme ({base_m})"
+
+        return {
+            "district_id": "london_wide",
+            "district_name": f"Londra Geneli ({count} Bölge)",
+            "domain": domain,
+            "metric_label": rep.get("metric_label") or dom_label,
+            "unit": unit,
+            "severity": rep["severity"],
+            "method": method,
+            "z_score": round(float(rep.get("z_score") or 0.0), 2),
+            "value": rep.get("value"),
+            "baseline_value": rep.get("baseline_value"),
+            "baseline_label": rep.get("baseline_label") or "Normal Değer",
+            "direction": rep.get("direction") or "high",
+            "threshold_label": f"Eşzamanlı {count} bölgede sınır aşımı",
+            "message": (
+                f"Londra genelinde {count} bölgede {dom_label.lower()} anomalisi "
+                f"({preview}{extra} — En kritik: {rep['district_name']}, {val_str} {unit})"
+            ),
+            "injected": any(bool(h.get("injected")) for h in hits),
+            "is_grouped": True,
+            "affected_count": count,
+            "affected_districts": seen_names,
+            "related_domains": [domain],
+            "correlation_rule": None,
+        }
+
+    def _build_composite_candidates(
+        self,
+        raw_hits: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Detect cross-domain correlated anomalies within the same district."""
+        # Collect active + current-batch single-domain signals per district
+        per_district: dict[str, dict[str, dict[str, Any]]] = {}
+
+        for key, inc in self.active_incidents.items():
+            if inc.get("is_grouped") or inc.get("domain") == "composite":
+                continue
+            did = str(inc["district_id"])
+            dom = str(inc["domain"])
+            per_district.setdefault(did, {})[dom] = inc
+
+        for h in raw_hits:
+            did = str(h["district_id"])
+            dom = str(h["domain"])
+            per_district.setdefault(did, {})[dom] = h
+
+        composites: dict[str, dict[str, Any]] = {}
+        for did, dom_map in per_district.items():
+            if len(dom_map) < 2:
+                continue
+            sample = next(iter(dom_map.values()))
+            dname = str(sample["district_name"])
+            doms = set(dom_map.keys())
+            injected = any(bool(x.get("injected")) for x in dom_map.values())
+
+            def _max_sev(keys: list[str]) -> str:
+                return max(
+                    (str(dom_map[k].get("severity", "warning")) for k in keys if k in dom_map),
+                    key=lambda s: SEVERITY_ORDER.get(s, 0),
+                    default="warning",
+                )
+
+            def _max_z(keys: list[str]) -> float:
+                zs = [float(dom_map[k].get("z_score") or 0.0) for k in keys if k in dom_map]
+                return round(max(zs, key=abs), 2) if zs else 0.0
+
+            if len(doms) >= 3:
+                ordered = sorted(doms)
+                labels = " + ".join(DOMAIN_LABELS_TR.get(d, d) for d in ordered)
+                composites[f"{did}|composite:multi_domain_stress"] = {
+                    "district_id": did,
+                    "district_name": dname,
+                    "domain": "composite",
+                    "metric_label": "Çoklu Altyapı Baskısı",
+                    "unit": "alan",
+                    "severity": "critical",
+                    "method": "Çapraz-Alan Korelasyon",
+                    "z_score": _max_z(ordered),
+                    "value": float(len(ordered)),
+                    "baseline_value": 1.0,
+                    "baseline_label": "Normal Aktif Alan",
+                    "direction": "high",
+                    "threshold_label": f"Eşzamanlı {len(ordered)} alanda anomali",
+                    "message": f"{dname} bölgesinde {len(ordered)} alanda eşzamanlı anomali tespit edildi ({labels})",
+                    "injected": injected,
+                    "is_grouped": False,
+                    "affected_count": 1,
+                    "affected_districts": [dname],
+                    "related_domains": ordered,
+                    "correlation_rule": "multi_domain_stress",
+                }
+                continue
+
+            if "weather" in doms and "traffic" in doms:
+                w = dom_map["weather"]
+                t = dom_map["traffic"]
+                sev = "critical" if _max_sev(["weather", "traffic"]) == "critical" else "warning"
+                composites[f"{did}|composite:weather_traffic"] = {
+                    "district_id": did,
+                    "district_name": dname,
+                    "domain": "composite",
+                    "metric_label": "Hava + Trafik Korelasyonu",
+                    "unit": str(t.get("unit") or "km/s"),
+                    "severity": sev,
+                    "method": "Çapraz-Alan Korelasyon",
+                    "z_score": _max_z(["weather", "traffic"]),
+                    "value": t.get("value"),
+                    "baseline_value": t.get("baseline_value"),
+                    "baseline_label": t.get("baseline_label") or "Normal Trafik Hızı",
+                    "direction": "low",
+                    "threshold_label": "Hava Durumu + Trafik eşzamanlı sapma",
+                    "message": (
+                        f"{dname} bölgesinde olumsuz hava koşullarıyla eşzamanlı trafik yavaşlaması "
+                        f"(Hız: {t.get('value')} km/s, {w.get('metric_label')}: {w.get('value')} {w.get('unit')})"
+                    ),
+                    "injected": injected,
+                    "is_grouped": False,
+                    "affected_count": 1,
+                    "affected_districts": [dname],
+                    "related_domains": ["weather", "traffic"],
+                    "correlation_rule": "weather_traffic",
+                }
+
+            if "traffic" in doms and "air_quality" in doms:
+                t = dom_map["traffic"]
+                aq = dom_map["air_quality"]
+                sev = "critical" if _max_sev(["traffic", "air_quality"]) == "critical" else "warning"
+                composites[f"{did}|composite:traffic_air_quality"] = {
+                    "district_id": did,
+                    "district_name": dname,
+                    "domain": "composite",
+                    "metric_label": "Trafik + Hava Kalitesi",
+                    "unit": str(aq.get("unit") or "puan"),
+                    "severity": sev,
+                    "method": "Çapraz-Alan Korelasyon",
+                    "z_score": _max_z(["traffic", "air_quality"]),
+                    "value": aq.get("value"),
+                    "baseline_value": aq.get("baseline_value"),
+                    "baseline_label": aq.get("baseline_label") or "Normal Hava Kalitesi",
+                    "direction": "high",
+                    "threshold_label": "Yoğun Trafik + Yüksek Hava Kirliliği",
+                    "message": (
+                        f"{dname} bölgesinde trafik yoğunluğu ile eşzamanlı hava kirliliği artışı "
+                        f"(AQI: {aq.get('value')} puan, Trafik: {t.get('value')} km/s)"
+                    ),
+                    "injected": injected,
+                    "is_grouped": False,
+                    "affected_count": 1,
+                    "affected_districts": [dname],
+                    "related_domains": ["traffic", "air_quality"],
+                    "correlation_rule": "traffic_air_quality",
+                }
+
+            if "weather" in doms and "energy" in doms:
+                w = dom_map["weather"]
+                e = dom_map["energy"]
+                sev = "critical" if _max_sev(["weather", "energy"]) == "critical" else "warning"
+                composites[f"{did}|composite:weather_energy"] = {
+                    "district_id": did,
+                    "district_name": dname,
+                    "domain": "composite",
+                    "metric_label": "Hava + Enerji Yükü",
+                    "unit": str(e.get("unit") or "MW"),
+                    "severity": sev,
+                    "method": "Çapraz-Alan Korelasyon",
+                    "z_score": _max_z(["weather", "energy"]),
+                    "value": e.get("value"),
+                    "baseline_value": e.get("baseline_value"),
+                    "baseline_label": e.get("baseline_label") or "Normal Enerji Yükü",
+                    "direction": "high",
+                    "threshold_label": "Hava Durumu + Enerji eşzamanlı sapma",
+                    "message": (
+                        f"{dname} bölgesinde hava koşullarına bağlı şebeke yükü artışı "
+                        f"(Yük: {e.get('value')} MW, {w.get('metric_label')}: {w.get('value')} {w.get('unit')})"
+                    ),
+                    "injected": injected,
+                    "is_grouped": False,
+                    "affected_count": 1,
+                    "affected_districts": [dname],
+                    "related_domains": ["weather", "energy"],
+                    "correlation_rule": "weather_energy",
+                }
+
+        return composites
+
+    def process_batch_hits(
+        self,
+        raw_hits: list[dict[str, Any]],
+        observed_keys: set[tuple[str, str]],
+        ts_iso: str,
+    ) -> dict[str, Any]:
+        """Process all raw threshold/Z-score hits for one micro-batch.
+
+        Returns a dict containing:
+        - `opened_count`: number of newly opened incidents (for cumulative counter)
+        - `changed_alerts`: incidents opened, escalated, periodically updated, or resolved (for MSSQL UPSERT)
+        - `feed_alerts`: ordered active + recent resolved incidents (for Redis & live UI)
+        - `alert_summary`: live counts of active/critical/warning/composite/grouped/resolved incidents
+        """
+        now_epoch = _parse_iso_epoch(ts_iso)
+
+        # 1. Keep every affected borough as an individual incident (city-wide grouping disabled)
+        candidates: dict[str, dict[str, Any]] = {}
+        grouped_domains: set[str] = set()
+
+        for h in raw_hits:
+            dom = str(h["domain"])
+            key = f"{h['district_id']}|{dom}"
+            cand = dict(h)
+            cand.setdefault("is_grouped", False)
+            cand.setdefault("affected_count", 1)
+            cand.setdefault("affected_districts", [h["district_name"]])
+            cand.setdefault("related_domains", [dom])
+            cand.setdefault("correlation_rule", None)
+            candidates[key] = cand
+
+        # 2. Cross-domain composite correlations (evaluated on raw single-district hits + active singletons)
+        composites = self._build_composite_candidates(raw_hits)
+        candidates.update(composites)
+
+        opened_count = 0
+        changed_alerts: list[dict[str, Any]] = []
+        observed_domains = {dom for _, dom in observed_keys}
+        observed_districts = {did for did, _ in observed_keys}
+
+        # 3. Open new incidents or update existing active incidents
+        for key, cand in candidates.items():
+            existing = self.active_incidents.get(key)
+            val = cand.get("value")
+            z_val = float(cand.get("z_score") or 0.0)
+            direction = str(cand.get("direction") or "high")
+
+            if existing is None:
+                if len(self.active_incidents) >= MAX_ACTIVE_INCIDENTS:
+                    continue
+                inc = {
+                    "alert_id": uuid.uuid4().hex[:10],
+                    "timestamp": ts_iso,
+                    "started_at": ts_iso,
+                    "last_seen_at": ts_iso,
+                    "resolved_at": None,
+                    "status": "active",
+                    "duration_sec": 0,
+                    "district_id": cand["district_id"],
+                    "district_name": cand["district_name"],
+                    "domain": cand["domain"],
+                    "metric_label": cand.get("metric_label") or "",
+                    "unit": cand.get("unit") or "",
+                    "severity": cand["severity"],
+                    "method": cand.get("method") or "",
+                    "z_score": round(z_val, 2),
+                    "peak_z_score": round(z_val, 2),
+                    "value": val,
+                    "peak_value": val,
+                    "baseline_value": cand.get("baseline_value"),
+                    "baseline_label": cand.get("baseline_label") or "Normal Değer",
+                    "direction": direction,
+                    "threshold_label": cand.get("threshold_label") or "",
+                    "message": cand.get("message") or "",
+                    "injected": bool(cand.get("injected")),
+                    "occurrence_count": 1,
+                    "is_grouped": bool(cand.get("is_grouped")),
+                    "affected_count": int(cand.get("affected_count") or 1),
+                    "affected_districts": list(cand.get("affected_districts") or []),
+                    "related_domains": list(cand.get("related_domains") or []),
+                    "correlation_rule": cand.get("correlation_rule"),
+                    "_normal_streak": 0,
+                    "_started_epoch": now_epoch,
+                    "_last_seen_epoch": now_epoch,
+                }
+                self.active_incidents[key] = inc
+                opened_count += 1
+                changed_alerts.append(_public_incident(inc))
+            else:
+                prev_sev = str(existing["severity"])
+                new_sev = str(cand["severity"])
+                escalated = SEVERITY_ORDER.get(new_sev, 0) > SEVERITY_ORDER.get(prev_sev, 0)
+                if escalated:
+                    existing["severity"] = new_sev
+
+                existing["timestamp"] = ts_iso
+                existing["last_seen_at"] = ts_iso
+                existing["_last_seen_epoch"] = now_epoch
+                existing["_normal_streak"] = 0
+                existing["occurrence_count"] = int(existing.get("occurrence_count", 1)) + 1
+                existing["duration_sec"] = max(0, int(round(now_epoch - float(existing["_started_epoch"]))))
+                existing["value"] = val
+                existing["z_score"] = round(z_val, 2)
+                existing["message"] = cand.get("message") or existing["message"]
+                existing["threshold_label"] = cand.get("threshold_label") or existing["threshold_label"]
+                existing["method"] = cand.get("method") or existing["method"]
+                existing["injected"] = bool(existing.get("injected") or cand.get("injected"))
+
+                peak_changed = False
+                if isinstance(val, (int, float)) and isinstance(existing.get("peak_value"), (int, float)):
+                    if _is_more_extreme(float(val), float(existing["peak_value"]), direction):
+                        existing["peak_value"] = val
+                        peak_changed = True
+                elif isinstance(val, (int, float)):
+                    existing["peak_value"] = val
+                    peak_changed = True
+
+                if abs(z_val) > abs(float(existing.get("peak_z_score") or 0.0)):
+                    existing["peak_z_score"] = round(z_val, 2)
+
+                group_changed = False
+                if existing.get("is_grouped"):
+                    new_count = int(cand.get("affected_count") or 1)
+                    if new_count != int(existing.get("affected_count") or 1):
+                        group_changed = True
+                    existing["affected_count"] = new_count
+                    existing["affected_districts"] = list(cand.get("affected_districts") or [])
+                    existing["district_name"] = cand["district_name"]
+
+                if escalated or peak_changed or group_changed or (existing["occurrence_count"] % 5 == 0):
+                    changed_alerts.append(_public_incident(existing))
+
+        # 4. Evaluate hysteresis / auto-resolution for active incidents not triggered in this batch
+        keys_to_resolve: list[str] = []
+        for key, inc in list(self.active_incidents.items()):
+            if key in candidates:
+                continue
+
+            did = str(inc["district_id"])
+            dom = str(inc["domain"])
+            is_grouped = bool(inc.get("is_grouped"))
+
+            # If a single-district incident is now subsumed by a city-wide grouped incident, resolve it cleanly
+            if not is_grouped and dom in grouped_domains:
+                keys_to_resolve.append(key)
+                continue
+
+            # Determine whether this incident's domain/district was actually observed in this batch
+            was_observed = False
+            if is_grouped:
+                was_observed = dom in observed_domains
+            elif dom == "composite":
+                was_observed = did in observed_districts
+            else:
+                was_observed = (did, dom) in observed_keys
+
+            if was_observed:
+                inc["_normal_streak"] = int(inc.get("_normal_streak", 0)) + 1
+
+            stale = (now_epoch - float(inc.get("_last_seen_epoch", now_epoch))) >= self.stale_timeout_sec
+            if inc["_normal_streak"] >= self.resolve_grace_batches or stale:
+                keys_to_resolve.append(key)
+
+        for key in keys_to_resolve:
+            inc = self.active_incidents.pop(key, None)
+            if inc is None:
+                continue
+            inc["status"] = "resolved"
+            inc["resolved_at"] = ts_iso
+            inc["last_seen_at"] = ts_iso
+            inc["duration_sec"] = max(1, int(round(now_epoch - float(inc.get("_started_epoch", now_epoch)))))
+            public_copy = _public_incident(inc)
+            self.resolved_history.appendleft(public_copy)
+            changed_alerts.append(public_copy)
+
+        # 5. Build ordered feed (active incidents first by severity/start time for stable UI order, then recent resolved)
+        active_sorted = sorted(
+            (_public_incident(inc) for inc in self.active_incidents.values()),
+            key=lambda al: (
+                SEVERITY_ORDER.get(str(al.get("severity", "warning")), 0),
+                1 if al.get("domain") == "composite" else 0,
+                1 if al.get("is_grouped") else 0,
+                str(al.get("started_at") or al.get("timestamp") or ""),
+                str(al.get("alert_id") or ""),
+            ),
+            reverse=True,
+        )
+        feed_alerts = (active_sorted + list(self.resolved_history))[: self.feed_limit]
+
+        alert_summary = {
+            "active_total": len(active_sorted),
+            "active_critical": sum(1 for al in active_sorted if al.get("severity") == "critical"),
+            "active_warning": sum(1 for al in active_sorted if al.get("severity") != "critical"),
+            "active_composite": sum(1 for al in active_sorted if al.get("domain") == "composite"),
+            "active_grouped": sum(1 for al in active_sorted if al.get("is_grouped")),
+            "resolved_recent": len(self.resolved_history),
+        }
+
+        return {
+            "opened_count": opened_count,
+            "changed_alerts": changed_alerts,
+            "feed_alerts": feed_alerts,
+            "alert_summary": alert_summary,
+        }

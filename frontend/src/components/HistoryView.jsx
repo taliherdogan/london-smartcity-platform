@@ -31,6 +31,8 @@ import {
   Zap,
 } from 'lucide-react'
 import { computeNiceYAxis, formatAxisTick, formatInt } from '../utils/format'
+import { DOMAIN_INFO_NOTES } from '../utils/metricNotes'
+import InfoTooltip from './InfoTooltip'
 
 const CHART_MARGIN = { top: 8, right: 10, left: 0, bottom: 0 }
 const AXIS_TICK = { fontSize: 10, fill: '#94a3b8', fontWeight: 500 }
@@ -876,8 +878,18 @@ function HistoryView() {
                         <Icon className="h-5 w-5" />
                       </span>
                       <div>
-                        <div className="text-sm font-extrabold text-slate-900">
-                          {cfg.kpiTitle}
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-sm font-extrabold text-slate-900">
+                            {cfg.kpiTitle}
+                          </span>
+                          {DOMAIN_INFO_NOTES[cfg.key] && (
+                            <InfoTooltip
+                              title={DOMAIN_INFO_NOTES[cfg.key].title}
+                              description={DOMAIN_INFO_NOTES[cfg.key].description}
+                              scale={DOMAIN_INFO_NOTES[cfg.key].scale}
+                              details={DOMAIN_INFO_NOTES[cfg.key].details}
+                            />
+                          )}
                         </div>
                         <div className="text-[11px] font-medium text-slate-400">
                           {cfg.kpiSubtitle}

@@ -1,12 +1,13 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   CheckCircle2,
   ChevronDown,
-  ChevronUp,
+  Clock,
   CloudLightning,
+  GitMerge,
   HelpCircle,
   Info,
   ShieldAlert,
@@ -19,6 +20,15 @@ import {
 import { formatInt, formatTime } from '../utils/format'
 
 const DOMAIN_META = {
+  composite: {
+    label: 'Çoklu Etki',
+    unit: 'alan',
+    icon: GitMerge,
+    iconBox: 'bg-indigo-50 text-indigo-600 ring-1 ring-indigo-200/80',
+    pill: 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200/70',
+    filterActive: 'bg-indigo-600 text-white shadow-sm',
+    filterIdle: 'bg-indigo-50/80 text-indigo-700 ring-1 ring-indigo-200/60 hover:bg-indigo-100/80',
+  },
   traffic: {
     label: 'Trafik',
     unit: 'km/s',
@@ -57,7 +67,7 @@ const DOMAIN_META = {
   },
 }
 
-const DOMAIN_ORDER = ['traffic', 'weather', 'air_quality', 'energy']
+const DOMAIN_ORDER = ['composite', 'traffic', 'weather', 'air_quality', 'energy']
 
 function formatRelativeTime(timestamp, nowMs) {
   if (!timestamp) return ''
@@ -71,11 +81,23 @@ function formatRelativeTime(timestamp, nowMs) {
   return formatTime(tsMs)
 }
 
+function formatDuration(seconds) {
+  const sec = Math.max(0, Math.round(Number(seconds) || 0))
+  if (sec < 60) return `${sec} sn`
+  const mins = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (mins < 60) return remSec > 0 ? `${mins} dk ${remSec} sn` : `${mins} dk`
+  const hrs = Math.floor(mins / 60)
+  const remMin = mins % 60
+  return remMin > 0 ? `${hrs} sa ${remMin} dk` : `${hrs} sa`
+}
+
 function formatCleanValue(val, domain) {
   const num = Number(val)
   if (!Number.isFinite(num)) return val
   if (domain === 'energy') return formatInt(num)
   if (domain === 'air_quality') return Math.round(num).toString()
+  if (domain === 'composite' && Number.isInteger(num)) return num.toString()
   return num.toFixed(1)
 }
 
@@ -101,15 +123,18 @@ function getComparisonInfo(al) {
 
   let text = 'Ani değişim'
   let detailText = 'Ani değişim tespit edildi'
-  if (isTempAlert) {
+  if (al.domain === 'composite' && al.unit === 'alan') {
+    text = `${Math.round(val)} alan aynı anda`
+    detailText = `${Math.round(val)} alanda eşzamanlı sorun`
+  } else if (isTempAlert) {
     const absDeg = Math.abs(val - base).toFixed(1)
     text = isLower ? `-${absDeg} °C` : `+${absDeg} °C`
     detailText = isLower ? `Normalden ${absDeg} °C daha soğuk` : `Normalden ${absDeg} °C daha sıcak`
-  } else if (al.domain === 'traffic' && isLower && pctDiff >= 2) {
+  } else if ((al.domain === 'traffic' || al.unit === 'km/s') && isLower && pctDiff >= 2) {
     text = `%${pctDiff} daha yavaş`
     detailText = `Normalden %${pctDiff} daha yavaş`
   } else if (!isLower && ratio >= 1.8) {
-    text = `Normalin ${ratio.toFixed(1)}x`
+    text = `Normalin ${ratio.toFixed(1)} katı`
     detailText = `Normalin ${ratio.toFixed(1)} katı`
   } else if (!isLower && pctDiff >= 2) {
     text = `%${pctDiff} yüksek`
@@ -118,8 +143,8 @@ function getComparisonInfo(al) {
     text = `%${pctDiff} düşük`
     detailText = `Normalden %${pctDiff} düşük`
   } else {
-    text = 'Eşik sınırı'
-    detailText = 'Sınır eşiğine ulaştı'
+    text = 'Sınırda'
+    detailText = 'Sınır değerine ulaştı'
   }
 
   const scaleMax = Math.max(val, base) * 1.15
@@ -135,31 +160,129 @@ function getComparisonInfo(al) {
   }
 }
 
+function getMetricDisplayName(al) {
+  if (al.metric_label) return al.metric_label
+  if (al.domain === 'traffic') return 'Ortalama Hız'
+  if (al.domain === 'air_quality') return 'Hava Kalitesi'
+  if (al.domain === 'energy') return 'Enerji Yükü'
+  if (al.domain === 'composite') return 'Eşzamanlı Etki'
+  if (al.domain === 'weather') {
+    return al.unit === 'm/s' || al.unit === 'km/s' ? 'Rüzgar Hızı' : 'Sıcaklık'
+  }
+  return 'Ölçüm'
+}
+
 function getReadableBaselineLabel(al) {
   const raw = (al.baseline_label || '').trim()
   if (raw === 'Son 60 sn Ort.' || raw === 'Son 1 Dakika Ortalaması') {
-    return 'Son 1 Dakika Ortalaması'
+    return 'Son 1 dk ort.'
   }
   if (!raw || raw === 'Beklenen Normal' || raw === 'Normal Değer') {
-    if (al.domain === 'traffic') return 'Normal Trafik Hızı'
-    if (al.domain === 'air_quality') return 'Normal Hava Kalitesi'
-    if (al.domain === 'energy') return 'Normal Enerji Yükü'
+    if (al.domain === 'traffic') return 'Normal hız'
+    if (al.domain === 'air_quality') return 'Normal seviye'
+    if (al.domain === 'energy') return 'Normal yük'
+    if (al.domain === 'composite') return 'Normal referans'
     if (al.domain === 'weather') {
-      return al.unit === 'm/s' || al.metric_label === 'Rüzgar Hızı'
-        ? 'Normal Rüzgar Hızı'
-        : 'Normal Sıcaklık'
+      return al.unit === 'm/s' || al.unit === 'km/s' || al.metric_label === 'Rüzgar Hızı'
+        ? 'Normal rüzgar'
+        : 'Normal sıcaklık'
     }
-    return 'Normal Değer'
+    return 'Normal değer'
   }
   return raw
 }
 
-const AnomalyCard = memo(function AnomalyCard({ al, nowMs, isExpanded, onToggle }) {
+function getPlainSummary(al) {
+  let msg = (al.message || '').trim()
+  if (!msg) return ''
+
+  // Strip redundant trailing value-only parentheticals already shown in the comparison box
+  // e.g. "(Hız: 20.2 km/s)", "(180 MW)", "(32.5 °C)", "(Ortalama: 28.4 km/s)"
+  msg = msg
+    .replace(/\s*\(Hız:\s*[\d.,]+\s*km\/s\)\s*$/i, '')
+    .replace(/\s*\(Ortalama:\s*[\d.,]+\s*[^)]+\)\s*$/i, '')
+    .replace(/\s*\([\d.,]+\s*(?:MW|°C|km\/s|m\/s|puan)\)\s*$/i, '')
+    .trim()
+
+  // For Z-score messages like "Ortalama Hız son 1 dakikalık ortalamanın altına düştü: 19.5 km/s"
+  msg = msg.replace(/:\s*[\d.,]+\s*(?:km\/s|MW|°C|m\/s|puan)\s*$/i, '').trim()
+
+  return msg
+}
+
+function getMeasuredMetricsText(al) {
+  if (al.domain === 'traffic') return 'Ortalama Hız, Yoğunluk, Yol Aksaması'
+  if (al.domain === 'air_quality') return 'Hava Kalitesi (AQI), İnce Toz (PM2.5)'
+  if (al.domain === 'weather') return 'Sıcaklık, Rüzgar Hızı'
+  if (al.domain === 'energy') return 'Bölgesel Enerji Yükü (MW)'
+  if (al.domain === 'composite') {
+    const rel = Array.isArray(al.related_domains) ? al.related_domains : []
+    const names = rel.map((d) => DOMAIN_META[d]?.label).filter(Boolean)
+    return names.length > 0 ? names.join(', ') : getMetricDisplayName(al)
+  }
+  return getMetricDisplayName(al)
+}
+
+function getAlertKey(al) {
+  return (
+    al.alert_id ||
+    `${al.district_id || 'unknown'}-${al.domain || 'unknown'}-${al.started_at || al.timestamp || ''}`
+  )
+}
+
+function useAnimatedNumber(targetValue, duration = 380) {
+  const numericTarget = Number(targetValue)
+  const isNumeric = Number.isFinite(numericTarget)
+  const [display, setDisplay] = useState(isNumeric ? numericTarget : targetValue)
+  const prevRef = useRef(isNumeric ? numericTarget : targetValue)
+
+  useEffect(() => {
+    if (!isNumeric) {
+      setDisplay(targetValue)
+      prevRef.current = targetValue
+      return undefined
+    }
+    const startVal = Number(prevRef.current)
+    if (!Number.isFinite(startVal) || Math.abs(numericTarget - startVal) < 0.01) {
+      setDisplay(numericTarget)
+      prevRef.current = numericTarget
+      return undefined
+    }
+
+    let rafId = null
+    const startTime = performance.now()
+    const step = (now) => {
+      const progress = Math.min(1, (now - startTime) / duration)
+      const eased = 1 - Math.pow(1 - progress, 3)
+      const current = startVal + (numericTarget - startVal) * eased
+      setDisplay(current)
+      if (progress < 1) {
+        rafId = requestAnimationFrame(step)
+      } else {
+        prevRef.current = numericTarget
+      }
+    }
+    rafId = requestAnimationFrame(step)
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId)
+      prevRef.current = numericTarget
+    }
+  }, [isNumeric, numericTarget, targetValue, duration])
+
+  return display
+}
+
+const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded, onToggle }) {
   const isCrit = al.severity === 'critical'
+  const isResolved = al.status === 'resolved'
+  const isComposite = al.domain === 'composite'
+
   const dMeta = DOMAIN_META[al.domain] || DOMAIN_META.traffic
   const DomainIcon = dMeta.icon
-  const exactTime = formatTime(al.timestamp)
-  const relTime = formatRelativeTime(al.timestamp, nowMs)
+  const startedTime = formatTime(al.started_at || al.timestamp)
+  const resolvedTime = al.resolved_at ? formatTime(al.resolved_at) : ''
+  const relTime = formatRelativeTime(al.resolved_at || al.last_seen_at || al.timestamp, nowMs)
+
   const rawUnit = al.unit || dMeta.unit
   const isLegacyWindMs = al.domain === 'weather' && rawUnit === 'm/s'
   const unit =
@@ -168,52 +291,138 @@ const AnomalyCard = memo(function AnomalyCard({ al, nowMs, isExpanded, onToggle 
       : isLegacyWindMs
         ? 'km/s'
         : rawUnit
+
   const displayValue = isLegacyWindMs ? Number(al.value) * 3.6 : al.value
+  const animatedDisplayValue = useAnimatedNumber(displayValue)
+
+  const [isValueFlashing, setIsValueFlashing] = useState(false)
+  const lastRawValueRef = useRef(displayValue)
+
+  useEffect(() => {
+    if (isResolved) return undefined
+    if (lastRawValueRef.current !== displayValue) {
+      lastRawValueRef.current = displayValue
+      setIsValueFlashing(true)
+      const t = setTimeout(() => setIsValueFlashing(false), 520)
+      return () => clearTimeout(t)
+    }
+    return undefined
+  }, [displayValue, isResolved])
+
   const hasBaseline = al.baseline_value !== undefined && al.baseline_value !== null
   const displayBaseline =
     hasBaseline && isLegacyWindMs ? Number(al.baseline_value) * 3.6 : al.baseline_value
   const baselineLabel = getReadableBaselineLabel(al)
+  const metricName = getMetricDisplayName(al)
   const comp = getComparisonInfo(
     isLegacyWindMs ? { ...al, value: displayValue, baseline_value: displayBaseline } : al
   )
   const DirIcon = comp.dir === 'down' ? ArrowDownRight : ArrowUpRight
 
+  const liveDurationSec = useMemo(() => {
+    if (isResolved) return Number(al.duration_sec) || 0
+    const startMs = Date.parse(al.started_at || al.timestamp || '')
+    if (Number.isFinite(startMs)) {
+      return Math.max(Number(al.duration_sec) || 0, Math.floor((nowMs - startMs) / 1000))
+    }
+    return Number(al.duration_sec) || 0
+  }, [al.duration_sec, al.started_at, al.timestamp, isResolved, nowMs])
+
+  const cardClass = isResolved
+    ? 'border-emerald-200/85 border-l-emerald-500 bg-gradient-to-r from-emerald-50/40 via-white to-white hover:border-emerald-300 hover:shadow-emerald-500/10'
+    : isComposite
+      ? 'anomaly-live-indigo border-indigo-200/90 border-l-indigo-600 bg-gradient-to-r from-indigo-50/40 via-white to-white hover:border-indigo-300'
+      : isCrit
+        ? 'anomaly-live-rose border-rose-200/90 border-l-rose-500 bg-gradient-to-r from-rose-50/40 via-white to-white hover:border-rose-300'
+        : 'anomaly-live-amber border-amber-200/90 border-l-amber-500 bg-gradient-to-r from-amber-50/35 via-white to-white hover:border-amber-300'
+
+  const liveBadgeClass = isComposite
+    ? 'bg-indigo-50 text-indigo-700 ring-indigo-200/80'
+    : isCrit
+      ? 'bg-rose-50 text-rose-700 ring-rose-200/80'
+      : 'bg-amber-50 text-amber-800 ring-amber-200/80'
+
+  const liveDotClass = isComposite ? 'bg-indigo-500' : isCrit ? 'bg-rose-500' : 'bg-amber-500'
+
+  const currentBoxToneClass = isResolved
+    ? 'bg-white ring-emerald-200/60'
+    : isValueFlashing
+      ? isComposite
+        ? 'bg-indigo-50/80 ring-indigo-300'
+        : isCrit
+          ? 'bg-rose-50/80 ring-rose-300'
+          : 'bg-amber-50/80 ring-amber-300'
+      : isComposite
+        ? 'bg-white ring-indigo-200/70'
+        : isCrit
+          ? 'bg-white ring-rose-200/70'
+          : 'bg-white ring-amber-200/70'
+
+  const relatedDomains = Array.isArray(al.related_domains) ? al.related_domains : []
+  const summaryText = getPlainSummary(al)
+
+  const isMultiDomainCount = isComposite && unit === 'alan'
+  const showDeviationBar =
+    hasBaseline && !isMultiDomainCount && Number(displayValue) >= 0 && Number(displayBaseline) > 0
+
+  const footerSummary = isResolved
+    ? liveDurationSec > 0
+      ? `${formatDuration(liveDurationSec)} sürdü`
+      : 'Kısa süreli'
+    : liveDurationSec >= 5
+      ? `${formatDuration(liveDurationSec)} süredir devam ediyor`
+      : 'Az önce başladı'
+
+  const formattedMeasured = formatCleanValue(animatedDisplayValue, al.domain)
+  const formattedBaseline = hasBaseline ? formatCleanValue(displayBaseline, al.domain) : null
+
   return (
     <div
-      className={`perf-card group rounded-xl border border-l-[3.5px] p-3 transition-shadow duration-150 hover:shadow-md ${
-        isCrit
-          ? 'border-rose-200/90 border-l-rose-500 bg-gradient-to-r from-rose-50/45 via-white to-white hover:border-rose-300'
-          : 'border-amber-200/90 border-l-amber-500 bg-gradient-to-r from-amber-50/40 via-white to-white hover:border-amber-300'
-      }`}
+      className={`perf-card anomaly-card-enter group rounded-xl border border-l-[3.5px] p-3 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md ${cardClass}`}
     >
-      {/* Top Row */}
+      {/* Top Row: Location + Domain/Severity + Live/Time */}
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-start gap-2.5">
           <span
-            className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${dMeta.iconBox}`}
+            className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-transform duration-200 group-hover:scale-105 ${
+              !isResolved ? 'anomaly-icon-breathe' : 'group-hover:-rotate-3'
+            } ${dMeta.iconBox}`}
           >
             <DomainIcon className="h-4 w-4" />
           </span>
           <div className="min-w-0">
-            <div className="truncate text-[13px] font-extrabold leading-snug text-slate-900">
-              {al.district_name}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-[13px] font-extrabold leading-snug text-slate-900">
+                {al.district_name}
+              </span>
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-1.5">
               <span
-                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide ${
-                  isCrit
-                    ? 'bg-rose-600 text-white shadow-2xs'
-                    : 'bg-amber-600 text-white shadow-2xs'
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold shadow-sm ${
+                  isResolved
+                    ? 'bg-emerald-500 text-white shadow-emerald-500/20'
+                    : isCrit
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-amber-500 text-white'
                 }`}
               >
-                <AlertTriangle className="h-2.5 w-2.5" />
-                {isCrit ? 'KRİTİK' : 'UYARI'}
+                {isResolved ? (
+                  <>
+                    <CheckCircle2 className="anomaly-check-pop h-2.5 w-2.5" />
+                    Normale Döndü
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="h-2.5 w-2.5" />
+                    {isCrit ? 'Kritik' : 'Uyarı'}
+                  </>
+                )}
               </span>
-              <span
-                className={`inline-block rounded-md px-1.5 py-0.5 text-[10px] font-bold ${dMeta.pill}`}
-              >
+
+              <span className={`inline-block rounded-md px-1.5 py-0.5 text-[10px] font-bold ${dMeta.pill}`}>
                 {dMeta.label}
               </span>
+
               {al.injected && (
                 <span className="inline-flex items-center gap-0.5 rounded-md bg-fuchsia-50 px-1.5 py-0.5 text-[10px] font-bold text-fuchsia-700 ring-1 ring-fuchsia-200/70">
                   <Sparkles className="h-2.5 w-2.5" />
@@ -224,189 +433,376 @@ const AnomalyCard = memo(function AnomalyCard({ al, nowMs, isExpanded, onToggle 
           </div>
         </div>
 
-        <span
-          className="shrink-0 whitespace-nowrap rounded-md bg-slate-100/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500"
-          title={exactTime ? `Kayıt Saati: ${exactTime}` : undefined}
-        >
-          {relTime}
-        </span>
+        {/* Right Top: Consistent Live / Relative Time Indicator */}
+        {isResolved ? (
+          <span
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-50/90 px-2 py-0.5 text-[10px] font-bold text-emerald-700 ring-1 ring-emerald-200/70"
+            title={resolvedTime ? `Normale dönüş saati: ${resolvedTime}` : undefined}
+          >
+            <Clock className="h-2.5 w-2.5 text-emerald-500" />
+            {relTime}
+          </span>
+        ) : (
+          <span
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ${liveBadgeClass}`}
+          >
+            <span className="relative flex h-2 w-2 items-center justify-center">
+              <span className={`live-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${liveDotClass}`} />
+              <span className={`relative inline-flex h-1.5 w-1.5 rounded-full ${liveDotClass}`} />
+            </span>
+            Canlı
+          </span>
+        )}
       </div>
 
-      {/* Plain-Language Message */}
-      <p className="mt-2 text-xs font-medium leading-relaxed text-slate-700">
-        {al.message}
-      </p>
+      {/* Plain-Language 1-Line Summary */}
+      {summaryText && (
+        <p className="mt-2 text-xs font-medium leading-snug text-slate-700">{summaryText}</p>
+      )}
 
-      {/* Sleek Comparison Metric Box */}
-      <div className="mt-2.5 rounded-xl bg-slate-50/90 p-2.5 ring-1 ring-slate-200/75">
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px]">
-            <span className="text-slate-500">
-              Şu an{' '}
-              <strong
-                className={`font-mono text-xs font-extrabold tabular-nums ${
-                  isCrit ? 'text-rose-600' : 'text-amber-700'
-                }`}
+      {/* Composite Related Domain Chips */}
+      {isComposite && relatedDomains.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+          {relatedDomains.map((rd) => {
+            const rm = DOMAIN_META[rd]
+            if (!rm) return null
+            const RIcon = rm.icon
+            return (
+              <span
+                key={rd}
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${rm.pill}`}
               >
-                {formatCleanValue(displayValue, al.domain)} {unit}
-              </strong>
-            </span>
-            {hasBaseline && (
-              <span className="text-[10px] text-slate-400">
-                / Normal{' '}
-                <strong className="font-mono font-bold text-slate-600 tabular-nums">
-                  {formatCleanValue(displayBaseline, al.domain)} {unit}
-                </strong>
+                <RIcon className="h-2.5 w-2.5" />
+                {rm.label}
               </span>
-            )}
-          </div>
+            )
+          })}
+        </div>
+      )}
 
+      {/* Clean Side-by-Side Comparison Box */}
+      <div
+        className={`mt-2.5 rounded-xl p-2.5 ring-1 transition-colors duration-200 ${
+          isResolved
+            ? 'bg-emerald-50/35 ring-emerald-200/60 group-hover:bg-emerald-50/55'
+            : 'bg-slate-50/90 ring-slate-200/70 group-hover:bg-slate-50'
+        }`}
+      >
+        {/* Metric Context Header + Prominent Delta Badge */}
+        <div className="flex items-center justify-between gap-2">
+          <span className="truncate text-[10px] font-bold text-slate-500">
+            {metricName}
+          </span>
           <span
-            className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-extrabold ${
-              isCrit
-                ? 'bg-rose-100 text-rose-700 ring-1 ring-rose-200/70'
-                : 'bg-amber-100 text-amber-800 ring-1 ring-amber-200/70'
+            className={`inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-extrabold transition-all duration-300 ${
+              isResolved
+                ? 'bg-teal-100/80 text-teal-800 ring-1 ring-teal-200/70'
+                : isComposite
+                  ? 'bg-indigo-100 text-indigo-700'
+                  : isCrit
+                    ? 'bg-rose-100 text-rose-700'
+                    : 'bg-amber-100 text-amber-800'
             }`}
           >
-            <DirIcon className="h-3 w-3" />
+            <DirIcon
+              className={`h-3 w-3 ${
+                comp.dir === 'down' ? 'anomaly-arrow-down' : 'anomaly-arrow-up'
+              }`}
+            />
             {comp.text}
           </span>
         </div>
 
-        {/* Visual Deviation Progress Bar (GPU-only scaleX) */}
-        {hasBaseline && (
-          <div className="mt-2">
-            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
-              <div
-                className={`h-full w-full origin-left rounded-full ${
-                  isCrit
-                    ? 'bg-gradient-to-r from-rose-500 to-pink-500'
-                    : 'bg-gradient-to-r from-amber-500 to-orange-500'
+        {/* 2-Column Value Readout: Measured vs Normal */}
+        <div className={`mt-2 grid gap-2 ${hasBaseline ? 'grid-cols-2' : 'grid-cols-1'}`}>
+          <div
+            className={`rounded-lg px-2.5 py-1.5 ring-1 transition-colors duration-300 ${currentBoxToneClass}`}
+          >
+            <div className="flex items-center justify-between gap-1 text-[9px] font-bold uppercase tracking-wide text-slate-400">
+              <span>{isResolved ? 'Olay Anı' : 'Şu An'}</span>
+              {!isResolved && (
+                <span
+                  className={`h-1.5 w-1.5 rounded-full transition-opacity duration-300 ${liveDotClass} ${
+                    isValueFlashing ? 'opacity-100' : 'opacity-50'
+                  }`}
+                />
+              )}
+            </div>
+            <div className="mt-0.5 flex items-baseline gap-1">
+              <strong
+                className={`inline-block font-mono text-sm font-extrabold leading-none tabular-nums transition-colors duration-300 ${
+                  isValueFlashing ? 'anomaly-value-flash' : ''
+                } ${
+                  isResolved
+                    ? 'text-slate-700'
+                    : isComposite
+                      ? 'text-indigo-700'
+                      : isCrit
+                        ? 'text-rose-600'
+                        : 'text-amber-700'
                 }`}
-                style={{ transform: `scaleX(${comp.fillPct / 100})` }}
-              />
+              >
+                {formattedMeasured}
+              </strong>
+              <span className="text-[10px] font-semibold text-slate-500">{unit}</span>
+            </div>
+          </div>
+
+          {hasBaseline && (
+            <div
+              className={`rounded-lg px-2.5 py-1.5 ring-1 transition-colors duration-200 ${
+                isResolved
+                  ? 'bg-emerald-50/75 ring-emerald-200/80'
+                  : 'bg-white/70 ring-slate-200/60'
+              }`}
+            >
               <div
-                className="absolute top-0 h-full w-0.5 bg-slate-800/80"
+                className={`flex items-center justify-between gap-1 truncate text-[9px] font-bold uppercase tracking-wide ${
+                  isResolved ? 'text-emerald-600/90' : 'text-slate-400'
+                }`}
+              >
+                <span className="truncate">{baselineLabel}</span>
+                {isResolved && <CheckCircle2 className="h-2.5 w-2.5 shrink-0 text-emerald-500" />}
+              </div>
+              <div className="mt-0.5 flex items-baseline gap-1">
+                <strong
+                  className={`font-mono text-sm font-bold leading-none tabular-nums ${
+                    isResolved ? 'text-emerald-700' : 'text-slate-600'
+                  }`}
+                >
+                  {formattedBaseline}
+                </strong>
+                <span
+                  className={`text-[10px] font-semibold ${
+                    isResolved ? 'text-emerald-600/80' : 'text-slate-400'
+                  }`}
+                >
+                  {unit}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Accurate Visual Comparison Bar */}
+        {showDeviationBar && (
+          <div className="mt-2.5">
+            <div className="relative h-2.5 w-full rounded-full bg-slate-200/80 shadow-inner">
+              <div
+                className={`relative h-full overflow-hidden rounded-full transition-[width] duration-500 ease-out ${
+                  isResolved
+                    ? 'anomaly-bar-grow bg-gradient-to-r from-emerald-400 to-teal-500'
+                    : isComposite
+                      ? 'bg-gradient-to-r from-indigo-500 to-purple-500'
+                      : isCrit
+                        ? 'bg-gradient-to-r from-rose-500 to-pink-500'
+                        : 'bg-gradient-to-r from-amber-500 to-orange-500'
+                }`}
+                style={{ width: `${comp.fillPct}%` }}
+              >
+                <span className={isResolved ? 'anomaly-bar-shimmer-calm' : 'anomaly-bar-shimmer'} />
+              </div>
+
+              {/* Current / Incident Tip Indicator */}
+              <span
+                className={`pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-white shadow-sm transition-[left] duration-500 ease-out ${
+                  isResolved ? 'bg-teal-500' : liveDotClass
+                }`}
+                style={{ left: `${comp.fillPct}%` }}
+              />
+
+              {/* Normal Baseline Tick Marker */}
+              <div
+                className={`absolute -top-0.5 h-3.5 w-0.5 rounded-full shadow-sm transition-[left] duration-500 ease-out ${
+                  isResolved ? 'bg-emerald-700' : 'bg-slate-800'
+                }`}
                 style={{ left: `${comp.basePct}%` }}
-                title={`${baselineLabel}: ${formatCleanValue(displayBaseline, al.domain)} ${unit}`}
+                title={`${baselineLabel}: ${formattedBaseline} ${unit}`}
               />
             </div>
-            <div className="mt-1 flex items-center justify-between text-[9px] font-semibold text-slate-400">
-              <span>Ölçülen</span>
-              <span>│ {baselineLabel}</span>
+            <div className="mt-1.5 flex items-center justify-between gap-2 text-[9px] font-semibold text-slate-500">
+              <span className="inline-flex items-center gap-1">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${!isResolved ? 'animate-pulse' : ''} ${
+                    isResolved
+                      ? 'bg-teal-500'
+                      : isComposite
+                        ? 'bg-indigo-500'
+                        : isCrit
+                          ? 'bg-rose-500'
+                          : 'bg-amber-500'
+                  }`}
+                />
+                {isResolved ? 'Olay anı' : 'Şu an'}
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 ${
+                  isResolved ? 'text-emerald-700' : 'text-slate-500'
+                }`}
+              >
+                <span
+                  className={`inline-block h-2.5 w-0.5 rounded-full ${
+                    isResolved ? 'bg-emerald-700' : 'bg-slate-800'
+                  }`}
+                />
+                {baselineLabel}
+              </span>
             </div>
           </div>
         )}
       </div>
 
-      {/* Expandable Details Toggle */}
-      <div className="mt-2 flex items-center justify-between">
-        <span className="text-[10px] font-semibold text-slate-400">
-          Otomatik Tespit
+      {/* Simple Human-Readable Footer */}
+      <div className="mt-2 flex items-center justify-between gap-2">
+        <span className="inline-flex min-w-0 items-center gap-1 truncate text-[10px] font-semibold text-slate-500 tabular-nums">
+          {isResolved ? (
+            <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
+          ) : (
+            <Clock className="h-3 w-3 shrink-0 text-slate-400" />
+          )}
+          <span className="truncate">{footerSummary}</span>
         </span>
         <button
           type="button"
-          onClick={() => onToggle(al.alert_id)}
-          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-slate-500 transition-colors hover:text-amber-700"
+          onClick={() => onToggle(alertKey)}
+          className={`inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-bold text-slate-500 transition-colors ${
+            isResolved
+              ? 'hover:bg-emerald-50 hover:text-emerald-700'
+              : 'hover:bg-slate-100 hover:text-slate-800'
+          }`}
         >
-          {isExpanded ? 'Detayı gizle' : 'Detaylar'}
-          {isExpanded ? (
-            <ChevronUp className="h-3 w-3" />
-          ) : (
-            <ChevronDown className="h-3 w-3" />
-          )}
+          {isExpanded ? 'Gizle' : 'Detaylar'}
+          <ChevronDown
+            className={`h-3 w-3 transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''}`}
+          />
         </button>
       </div>
 
-      {isExpanded && (
-        <div className="mt-1.5 space-y-1 rounded-lg bg-slate-100/70 px-2.5 py-2 text-[10px] text-slate-600 ring-1 ring-slate-200/70">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">Sapma Özeti:</span>
-            <span className="font-bold text-slate-700">{comp.detailText}</span>
-          </div>
-          {hasBaseline && (
+      {/* Technical Details Only When Expanded (Smooth Accordion) */}
+      <div
+        className={`grid transition-all duration-200 ease-out ${
+          isExpanded ? 'mt-2 grid-rows-[1fr] opacity-100' : 'mt-0 grid-rows-[0fr] opacity-0'
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div className="space-y-1.5 rounded-lg bg-slate-50 px-2.5 py-2 text-[10px] text-slate-600 ring-1 ring-slate-200/70">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">{baselineLabel}:</span>
-              <span className="font-mono font-semibold text-slate-700">
-                {formatCleanValue(displayBaseline, al.domain)} {unit}
+              <span className="text-slate-400">Durum Özeti:</span>
+              <span className="font-bold text-slate-700">{comp.detailText}</span>
+            </div>
+            <div className="flex items-start justify-between gap-2">
+              <span className="shrink-0 text-slate-400">Ölçülen Metrikler:</span>
+              <span className="text-right font-semibold text-slate-700">
+                {getMeasuredMetricsText(al)}
               </span>
             </div>
-          )}
-          {exactTime && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">Kayıt Saati:</span>
-              <span className="font-mono font-semibold text-slate-700">{exactTime}</span>
-            </div>
-          )}
+            {startedTime && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Başlangıç Saati:</span>
+                <span className="font-mono font-semibold text-slate-700">{startedTime}</span>
+              </div>
+            )}
+            {isResolved && resolvedTime && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Normale Dönüş:</span>
+                <span className="font-mono font-semibold text-emerald-700">{resolvedTime}</span>
+              </div>
+            )}
+            {al.method && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Tespit Yöntemi:</span>
+                <span className="font-semibold text-slate-700">{al.method}</span>
+              </div>
+            )}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   )
 })
 
-function AnomalyFeed({ alerts = [], cumulativeAlerts = 0, isOffline = false }) {
-  const [severityFilter, setSeverityFilter] = useState('all')
+function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, isOffline = false }) {
+  const [viewMode, setViewMode] = useState('active')
+  const [onlyCritical, setOnlyCritical] = useState(false)
   const [domainFilter, setDomainFilter] = useState('all')
   const [showGuide, setShowGuide] = useState(false)
-  const [expandedId, setExpandedId] = useState(null)
+  const [expandedKey, setExpandedKey] = useState(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const hasAlerts = alerts.length > 0
 
-  // Update relative timestamps every 5s (only while alerts exist, tab is visible, and online)
   useEffect(() => {
     if (!hasAlerts || isOffline) return undefined
     const timer = setInterval(() => {
       if (!document.hidden) setNowMs(Date.now())
-    }, 5000)
+    }, 1000)
     return () => clearInterval(timer)
   }, [hasAlerts, isOffline])
 
   const handleToggleExpand = useCallback((id) => {
-    setExpandedId((prev) => (prev === id ? null : id))
+    setExpandedKey((prev) => (prev === id ? null : id))
   }, [])
 
-  const counts = useMemo(() => {
-    let critical = 0
-    let warning = 0
-    const byDomain = { traffic: 0, weather: 0, air_quality: 0, energy: 0 }
+  const { activeList, resolvedList } = useMemo(() => {
+    const active = []
+    const resolved = []
     for (const al of alerts) {
-      if (al.severity === 'critical') critical += 1
-      else warning += 1
-      if (byDomain[al.domain] !== undefined) byDomain[al.domain] += 1
+      if (al.is_grouped || al.district_id === 'london_wide') continue
+      if (al.status === 'resolved') resolved.push(al)
+      else active.push(al)
     }
-    return { critical, warning, total: alerts.length, byDomain }
+    return { activeList: active, resolvedList: resolved }
   }, [alerts])
 
+  // Items currently scoped by the selected tab (Devam Eden vs Normale Dönenler)
+  const tabAlerts = viewMode === 'active' ? activeList : resolvedList
+
+  // Domain & critical counts strictly match the currently selected tab so numbers never contradict
+  const tabCounts = useMemo(() => {
+    let critical = 0
+    const byDomain = { composite: 0, traffic: 0, weather: 0, air_quality: 0, energy: 0 }
+    for (const al of tabAlerts) {
+      if (al.severity === 'critical') critical += 1
+      if (byDomain[al.domain] !== undefined) byDomain[al.domain] += 1
+    }
+    return { critical, byDomain }
+  }, [tabAlerts])
+
   const filteredAlerts = useMemo(() => {
-    return alerts.filter((al) => {
-      if (severityFilter === 'critical' && al.severity !== 'critical') return false
-      if (severityFilter === 'warning' && al.severity === 'critical') return false
+    return tabAlerts.filter((al) => {
+      if (onlyCritical && al.severity !== 'critical') return false
       if (domainFilter !== 'all' && al.domain !== domainFilter) return false
       return true
     })
-  }, [alerts, severityFilter, domainFilter])
+  }, [tabAlerts, onlyCritical, domainFilter])
 
-  const sessionTotal = Math.max(cumulativeAlerts, alerts.length)
-  const hasCritical = counts.critical > 0
+  const activeCount = activeList.length
+  const hasActiveCritical = activeList.some((a) => a.severity === 'critical')
+  const hasActiveAny = activeCount > 0
 
-  const topBarClass = hasCritical
+  const topBarClass = hasActiveCritical
     ? 'bg-gradient-to-r from-rose-600 via-pink-500 to-fuchsia-500'
-    : alerts.length > 0
+    : hasActiveAny
       ? 'bg-gradient-to-r from-amber-500 via-orange-500 to-amber-400'
       : 'bg-gradient-to-r from-emerald-500 via-teal-400 to-cyan-400'
 
-  const headerIconClass = hasCritical
+  const headerIconClass = hasActiveCritical
     ? 'bg-gradient-to-br from-rose-600 to-pink-600 shadow-rose-500/25'
-    : alerts.length > 0
+    : hasActiveAny
       ? 'bg-gradient-to-br from-amber-500 to-orange-600 shadow-amber-500/25'
       : 'bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-500/25'
 
-  const dotBgClass = hasCritical
+  const dotBgClass = hasActiveCritical
     ? 'bg-rose-500'
-    : alerts.length > 0
+    : hasActiveAny
       ? 'bg-amber-500'
       : 'bg-emerald-500'
+
+  const handleTabChange = (nextMode) => {
+    setViewMode(nextMode)
+    setOnlyCritical(false)
+    setDomainFilter('all')
+  }
 
   return (
     <div className="perf-card relative flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
@@ -419,7 +815,7 @@ function AnomalyFeed({ alerts = [], cumulativeAlerts = 0, isOffline = false }) {
           <span
             className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-white shadow-sm ${headerIconClass}`}
           >
-            {alerts.length > 0 ? (
+            {hasActiveAny ? (
               <ShieldAlert className="h-4 w-4" />
             ) : (
               <ShieldCheck className="h-4 w-4" />
@@ -434,8 +830,10 @@ function AnomalyFeed({ alerts = [], cumulativeAlerts = 0, isOffline = false }) {
             <h3 className="truncate text-sm font-extrabold leading-tight text-slate-900">
               Canlı Anomali Akışı
             </h3>
-            <p className="truncate text-[11px] font-medium text-slate-400">
-              Anlık sapma ve eşik takibi
+            <p className="truncate text-[11px] font-medium text-slate-500">
+              {hasActiveAny
+                ? `${activeCount} olay şu an devam ediyor`
+                : 'Şu an Londra genelinde her şey normal'}
             </p>
           </div>
         </div>
@@ -445,171 +843,180 @@ function AnomalyFeed({ alerts = [], cumulativeAlerts = 0, isOffline = false }) {
           onClick={() => setShowGuide((v) => !v)}
           className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
             showGuide
-              ? 'bg-slate-800 text-white shadow-sm shadow-slate-500/20'
+              ? 'bg-slate-800 text-white shadow-sm'
               : 'bg-slate-100/90 text-slate-700 ring-1 ring-slate-200/80 hover:bg-slate-200/80'
           }`}
-          title="Anomalilerin nasıl tespit edildiğini öğrenin"
+          title="Bu panelin nasıl çalıştığını görün"
         >
           <HelpCircle className="h-3.5 w-3.5" />
           Nasıl Çalışır?
         </button>
       </div>
 
-      {/* Collapsible Plain-Language Guide */}
+      {/* Plain-Language Guide */}
       {showGuide && (
-        <div className="mb-3 rounded-xl border border-slate-200/90 bg-gradient-to-br from-slate-50/80 via-white to-amber-50/30 p-3 text-[11px] leading-relaxed text-slate-600">
+        <div className="mb-3 rounded-xl border border-slate-200/90 bg-slate-50/80 p-3 text-[11px] leading-relaxed text-slate-600">
           <div className="mb-1.5 flex items-center gap-1.5 font-extrabold text-slate-800">
             <Info className="h-3.5 w-3.5 text-slate-600" />
-            Anomali Sistemi Nasıl Çalışır?
+            Bu Panel Ne Gösterir?
           </div>
           <ul className="space-y-1.5">
             <li className="flex items-start gap-1.5">
-              <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-rose-500" />
-              <span>
-                <strong className="text-rose-700">Kritik:</strong> Trafik 12 km/s altına indiğinde,
-                hava kalitesi tehlikeli düzeye çıktığında veya şebeke yükü +%25 aştığında anında
-                tetiklenir.
-              </span>
-            </li>
-            <li className="flex items-start gap-1.5">
               <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-amber-500" />
               <span>
-                <strong className="text-amber-700">Uyarı:</strong> Ana yollarda trafik aksaması veya
-                son 1 dakikalık ortalamadan ani bir sapma görüldüğünde listelenir.
+                <strong className="text-slate-800">Devam Eden:</strong> Trafik, hava veya enerjide
+                normalin dışına çıkan ve şu an süren durumlar burada canlı güncellenir.
               </span>
             </li>
             <li className="flex items-start gap-1.5">
-              <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-slate-400" />
-              <span className="text-slate-500">
-                Listede performans için <strong>en güncel 25 kayıt</strong> tutulur; sayaç oturum
-                boyunca tespit edilen toplam sayıyı gösterir.
+              <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+              <span>
+                <strong className="text-slate-800">Normale Dönenler:</strong> Sorun bittiğinde olay
+                otomatik kapanır ve ne kadar sürdüğüyle birlikte geçmiş sekmesine taşınır.
+              </span>
+            </li>
+            <li className="flex items-start gap-1.5">
+              <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-indigo-500" />
+              <span>
+                <strong className="text-slate-800">Çoklu Etki:</strong> Aynı bölgede birden fazla
+                alan (ör. hava durumu ve trafik) eşzamanlı etkilendiğinde tek kartta vurgulanır.
               </span>
             </li>
           </ul>
         </div>
       )}
 
-      {/* Clean Full-Width Severity Segmented Control */}
-      <div className="mb-2.5 grid grid-cols-3 gap-1 rounded-xl bg-slate-100/90 p-1 ring-1 ring-slate-200/70">
+      {/* Primary 2-Tab Switcher: Devam Eden vs Normale Dönenler */}
+      <div className="mb-2.5 grid grid-cols-2 gap-1 rounded-xl bg-slate-100/90 p-1 ring-1 ring-slate-200/70">
         <button
           type="button"
-          onClick={() => setSeverityFilter('all')}
-          className={`rounded-lg px-2 py-1.5 text-[11px] font-bold transition-colors ${
-            severityFilter === 'all'
+          onClick={() => handleTabChange('active')}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+            viewMode === 'active'
               ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
               : 'text-slate-500 hover:text-slate-800'
           }`}
         >
-          Tümü ({counts.total})
+          <span
+            className={`h-2 w-2 rounded-full ${
+              hasActiveCritical ? 'bg-rose-500' : hasActiveAny ? 'bg-amber-500' : 'bg-emerald-500'
+            }`}
+          />
+          Devam Eden ({activeList.length})
         </button>
         <button
           type="button"
-          onClick={() => setSeverityFilter('critical')}
-          className={`rounded-lg px-2 py-1.5 text-[11px] font-bold transition-colors ${
-            severityFilter === 'critical'
-              ? 'bg-gradient-to-r from-rose-600 to-pink-600 text-white shadow-sm'
-              : 'text-rose-600 hover:bg-rose-50/80'
+          onClick={() => handleTabChange('resolved')}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+            viewMode === 'resolved'
+              ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
+              : 'text-slate-500 hover:text-slate-800'
           }`}
         >
-          Kritik ({counts.critical})
-        </button>
-        <button
-          type="button"
-          onClick={() => setSeverityFilter('warning')}
-          className={`rounded-lg px-2 py-1.5 text-[11px] font-bold transition-colors ${
-            severityFilter === 'warning'
-              ? 'bg-gradient-to-r from-amber-500 to-orange-600 text-white shadow-sm'
-              : 'text-amber-700 hover:bg-amber-50/80'
-          }`}
-        >
-          Uyarı ({counts.warning})
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+          Normale Dönenler ({resolvedList.length})
         </button>
       </div>
 
-      {/* Domain Quick-Filter Pills + Session Counter */}
-      {(alerts.length > 0 || sessionTotal > 0) && (
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {alerts.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setDomainFilter('all')}
-                  className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold transition-colors ${
-                    domainFilter === 'all'
-                      ? 'bg-slate-800 text-white shadow-sm'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  Tüm Alanlar
-                </button>
-                {DOMAIN_ORDER.map((dom) => {
-                  const count = counts.byDomain[dom] || 0
-                  if (count === 0 && domainFilter !== dom) return null
-                  const meta = DOMAIN_META[dom]
-                  const Icon = meta.icon
-                  const active = domainFilter === dom
-                  return (
-                    <button
-                      key={dom}
-                      type="button"
-                      onClick={() => setDomainFilter(active ? 'all' : dom)}
-                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold transition-colors ${
-                        active ? meta.filterActive : meta.filterIdle
-                      }`}
-                    >
-                      <Icon className="h-3 w-3" />
-                      {meta.label} ({count})
-                    </button>
-                  )
-                })}
-              </>
-            )}
-          </div>
+      {/* Single Compact Filter Row (only shown when current tab has items) */}
+      {tabAlerts.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setDomainFilter('all')
+              setOnlyCritical(false)
+            }}
+            className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold transition-colors ${
+              domainFilter === 'all' && !onlyCritical
+                ? 'bg-slate-800 text-white shadow-sm'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            Tümü
+          </button>
 
-          {sessionTotal > 0 && (
-            <span
-              className="shrink-0 whitespace-nowrap rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-500 ring-1 ring-slate-200/70 tabular-nums"
-              title={
-                sessionTotal > alerts.length
-                  ? `Listede en güncel ${alerts.length} kayıt gösteriliyor. Oturum başından beri toplam ${sessionTotal} anomali tespit edildi.`
-                  : `Oturum boyunca toplam ${sessionTotal} anomali tespit edildi.`
-              }
+          {tabCounts.critical > 0 && (
+            <button
+              type="button"
+              onClick={() => setOnlyCritical((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold transition-colors ${
+                onlyCritical
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : 'bg-rose-50 text-rose-700 ring-1 ring-rose-200/70 hover:bg-rose-100'
+              }`}
             >
-              {sessionTotal > alerts.length
-                ? `Son ${alerts.length} / Toplam ${sessionTotal}`
-                : `Toplam ${sessionTotal}`}
-            </span>
+              <AlertTriangle className="h-3 w-3" />
+              Sadece Kritik ({tabCounts.critical})
+            </button>
           )}
+
+          {DOMAIN_ORDER.map((dom) => {
+            const count = tabCounts.byDomain[dom] || 0
+            if (count === 0 && domainFilter !== dom) return null
+            const meta = DOMAIN_META[dom]
+            const Icon = meta.icon
+            const active = domainFilter === dom
+            return (
+              <button
+                key={dom}
+                type="button"
+                onClick={() => setDomainFilter(active ? 'all' : dom)}
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold transition-colors ${
+                  active ? meta.filterActive : meta.filterIdle
+                }`}
+              >
+                <Icon className="h-3 w-3" />
+                {meta.label} ({count})
+              </button>
+            )
+          })}
         </div>
       )}
 
-      {/* Alert List or Empty State */}
+      {/* Alert List or Clean Empty State */}
       {filteredAlerts.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-emerald-200 bg-gradient-to-b from-emerald-50/50 to-teal-50/30 p-6 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-500 text-white shadow-md shadow-emerald-500/20">
             <CheckCircle2 className="h-6 w-6" />
           </div>
           <p className="mt-3 text-sm font-extrabold text-emerald-950">
-            {alerts.length === 0 ? 'Londra Genelinde Her Şey Normal' : 'Bu Filtrede Kayıt Yok'}
+            {viewMode === 'active'
+              ? 'Şu An Aktif Anomali Yok'
+              : resolvedList.length === 0
+                ? 'Henüz Kapanan Olay Yok'
+                : 'Bu Filtrede Kayıt Yok'}
           </p>
           <p className="mt-1 max-w-[260px] text-xs leading-relaxed text-slate-500">
-            {alerts.length === 0
-              ? 'Tüm bölgeler canlı olarak izleniyor. Trafik, hava veya enerjide olağan dışı bir durum oluştuğunda anında burada görünür.'
-              : 'Seçili filtrede kayıt bulunmuyor. Diğer anomalileri görmek için filtreyi temizleyebilirsiniz.'}
+            {viewMode === 'active'
+              ? 'Londra genelinde tüm bölgeler normal seyrediyor. Olağan dışı bir durum oluştuğunda anında burada görünür.'
+              : 'Seçili filtreye uygun geçmiş kayıt bulunmuyor.'}
           </p>
+          {viewMode === 'active' && resolvedList.length > 0 && (
+            <button
+              type="button"
+              onClick={() => handleTabChange('resolved')}
+              className="mt-3 rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-emerald-700 shadow-sm ring-1 ring-emerald-200 hover:bg-emerald-50"
+            >
+              Normale Dönen {resolvedList.length} Olayı Gör
+            </button>
+          )}
         </div>
       ) : (
         <div className="thin-scrollbar max-h-[540px] space-y-2.5 overflow-y-auto pr-1">
-          {filteredAlerts.map((al) => (
-            <AnomalyCard
-              key={al.alert_id}
-              al={al}
-              nowMs={nowMs}
-              isExpanded={expandedId === al.alert_id}
-              onToggle={handleToggleExpand}
-            />
-          ))}
+          {filteredAlerts.map((al) => {
+            const alertKey = getAlertKey(al)
+            return (
+              <AnomalyCard
+                key={alertKey}
+                al={al}
+                alertKey={alertKey}
+                nowMs={nowMs}
+                isExpanded={expandedKey === alertKey}
+                onToggle={handleToggleExpand}
+              />
+            )
+          })}
         </div>
       )}
     </div>

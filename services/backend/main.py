@@ -594,9 +594,10 @@ async def storage_snapshots(
 
 @app.get("/api/storage/alerts")
 async def storage_alerts(
-    domain: str | None = Query(default=None, pattern="^(traffic|weather|air_quality|energy)$"),
+    domain: str | None = Query(default=None, pattern="^(traffic|weather|air_quality|energy|composite)$"),
     district_id: str | None = Query(default=None),
     severity: str | None = Query(default=None, pattern="^(warning|critical)$"),
+    status: str | None = Query(default=None, pattern="^(active|resolved)$"),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict[str, Any]:
     """Query permanently stored anomaly alerts from MSSQL."""
@@ -605,6 +606,7 @@ async def storage_alerts(
         domain=domain,
         district_id=district_id,
         severity=severity,
+        status=status,
         limit=limit,
     )
     return {"count": len(rows), "items": rows}

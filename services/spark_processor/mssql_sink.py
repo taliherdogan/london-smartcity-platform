@@ -209,7 +209,10 @@ class MSSQLSink:
                     SELECT TOP 40
                         uyari_id, kayit_zamani_utc, bolge_id, bolge_adi, alan,
                         metrik_etiketi, birim, seviye, tespit_yontemi, z_skoru,
-                        olculen_deger, referans_deger, esik_etiketi, aciklama, test_enjekte
+                        olculen_deger, referans_deger, esik_etiketi, aciklama, test_enjekte,
+                        durum, baslangic_zamani_utc, bitis_zamani_utc, sure_sn,
+                        pik_deger, tekrar_sayisi, gruplu, etkilenen_bolge_sayisi,
+                        iliskili_alanlar_json, etkilenen_bolgeler_json
                     FROM dbo.anomali_uyarilari
                     ORDER BY kayit_zamani_utc DESC, id DESC
                     """
@@ -222,15 +225,54 @@ class MSSQLSink:
                         if isinstance(rec_at, datetime)
                         else str(rec_at)
                     )
+                    st_at = al.get("baslangic_zamani_utc")
+                    started_iso = (
+                        st_at.replace(tzinfo=timezone.utc).isoformat()
+                        if isinstance(st_at, datetime)
+                        else ts_iso
+                    )
+                    res_at = al.get("bitis_zamani_utc")
+                    resolved_iso = (
+                        res_at.replace(tzinfo=timezone.utc).isoformat()
+                        if isinstance(res_at, datetime)
+                        else None
+                    )
                     method = al.get("tespit_yontemi") or ""
                     z_val = float(al["z_skoru"]) if al.get("z_skoru") is not None else 0.0
                     val = float(al["olculen_deger"]) if al.get("olculen_deger") is not None else 0.0
+                    peak_val = float(al["pik_deger"]) if al.get("pik_deger") is not None else val
                     ref_val = float(al["referans_deger"]) if al.get("referans_deger") is not None else None
                     is_low = (ref_val is not None and val < ref_val) or (ref_val is None and z_val < 0)
+
+                    related_domains: list[str] = []
+                    raw_rel = al.get("iliskili_alanlar_json")
+                    if isinstance(raw_rel, str) and raw_rel:
+                        try:
+                            parsed_rel = json.loads(raw_rel)
+                            if isinstance(parsed_rel, list):
+                                related_domains = [str(x) for x in parsed_rel]
+                        except Exception:
+                            pass
+
+                    affected_districts: list[str] = []
+                    raw_aff = al.get("etkilenen_bolgeler_json")
+                    if isinstance(raw_aff, str) and raw_aff:
+                        try:
+                            parsed_aff = json.loads(raw_aff)
+                            if isinstance(parsed_aff, list):
+                                affected_districts = [str(x) for x in parsed_aff]
+                        except Exception:
+                            pass
+
                     alerts_out.append(
                         {
                             "alert_id": al["uyari_id"],
                             "timestamp": ts_iso,
+                            "started_at": started_iso,
+                            "last_seen_at": resolved_iso or ts_iso,
+                            "resolved_at": resolved_iso,
+                            "status": str(al.get("durum") or "resolved"),
+                            "duration_sec": int(al.get("sure_sn") or 0),
                             "district_id": al["bolge_id"],
                             "district_name": al["bolge_adi"],
                             "domain": al["alan"],
@@ -240,6 +282,7 @@ class MSSQLSink:
                             "method": method,
                             "z_score": z_val,
                             "value": val,
+                            "peak_value": peak_val,
                             "baseline_value": ref_val,
                             "baseline_label": (
                                 "Son 1 Dakika Ortalaması" if method == "Z-Score Sapması" else "Normal Değer"
@@ -248,6 +291,11 @@ class MSSQLSink:
                             "threshold_label": al.get("esik_etiketi") or "",
                             "message": al.get("aciklama") or "",
                             "injected": bool(al.get("test_enjekte")),
+                            "occurrence_count": int(al.get("tekrar_sayisi") or 1),
+                            "is_grouped": bool(al.get("gruplu")),
+                            "affected_count": int(al.get("etkilenen_bolge_sayisi") or 1),
+                            "related_domains": related_domains,
+                            "affected_districts": affected_districts,
                         }
                     )
                 result["recent_alerts"] = alerts_out
@@ -361,27 +409,44 @@ class MSSQLSink:
                     )
                 )
 
-        alert_rows = [
-            (
-                str(al["alert_id"]),
-                rec_utc,
-                lon_naive,
-                str(al["district_id"]),
-                str(al["district_name"]),
-                str(al["domain"]),
-                str(al.get("metric_label") or ""),
-                str(al.get("unit") or ""),
-                str(al["severity"]),
-                str(al.get("method") or ""),
-                float(al["z_score"]) if al.get("z_score") is not None else None,
-                float(al["value"]) if al.get("value") is not None else None,
-                float(al["baseline_value"]) if al.get("baseline_value") is not None else None,
-                str(al.get("threshold_label") or ""),
-                str(al.get("message") or ""),
-                1 if al.get("injected") else 0,
+        alert_rows = []
+        for al in new_alerts:
+            started_utc = _parse_iso_utc(str(al["started_at"])) if al.get("started_at") else rec_utc
+            resolved_utc = _parse_iso_utc(str(al["resolved_at"])) if al.get("resolved_at") else None
+            val_f = float(al["value"]) if al.get("value") is not None else None
+            peak_f = float(al["peak_value"]) if al.get("peak_value") is not None else val_f
+            rel_json = json.dumps(al.get("related_domains") or [], separators=(",", ":"))
+            aff_json = json.dumps(al.get("affected_districts") or [], separators=(",", ":"))
+            alert_rows.append(
+                (
+                    str(al["alert_id"]),
+                    rec_utc,
+                    lon_naive,
+                    str(al["district_id"]),
+                    str(al["district_name"]),
+                    str(al["domain"]),
+                    str(al.get("metric_label") or ""),
+                    str(al.get("unit") or ""),
+                    str(al["severity"]),
+                    str(al.get("method") or ""),
+                    float(al["z_score"]) if al.get("z_score") is not None else None,
+                    val_f,
+                    float(al["baseline_value"]) if al.get("baseline_value") is not None else None,
+                    str(al.get("threshold_label") or ""),
+                    str(al.get("message") or ""),
+                    1 if al.get("injected") else 0,
+                    str(al.get("status") or "active"),
+                    started_utc,
+                    resolved_utc,
+                    int(al.get("duration_sec") or 0),
+                    peak_f,
+                    int(al.get("occurrence_count") or 1),
+                    1 if al.get("is_grouped") else 0,
+                    int(al.get("affected_count") or 1),
+                    rel_json,
+                    aff_json,
+                )
             )
-            for al in new_alerts
-        ]
 
         telemetry_row = (
             rec_utc,
@@ -436,14 +501,65 @@ class MSSQLSink:
                     for al_row in alert_rows:
                         cur.execute(
                             """
-                            IF NOT EXISTS (SELECT 1 FROM dbo.anomali_uyarilari WHERE uyari_id = %s)
+                            IF EXISTS (SELECT 1 FROM dbo.anomali_uyarilari WHERE uyari_id = %s)
+                            UPDATE dbo.anomali_uyarilari
+                            SET kayit_zamani_utc = %s,
+                                londra_zamani = %s,
+                                bolge_adi = %s,
+                                seviye = %s,
+                                tespit_yontemi = %s,
+                                z_skoru = %s,
+                                olculen_deger = %s,
+                                esik_etiketi = %s,
+                                aciklama = %s,
+                                test_enjekte = %s,
+                                durum = %s,
+                                bitis_zamani_utc = %s,
+                                sure_sn = %s,
+                                pik_deger = %s,
+                                tekrar_sayisi = %s,
+                                gruplu = %s,
+                                etkilenen_bolge_sayisi = %s,
+                                iliskili_alanlar_json = %s,
+                                etkilenen_bolgeler_json = %s
+                            WHERE uyari_id = %s
+                            ELSE
                             INSERT INTO dbo.anomali_uyarilari (
                                 uyari_id, kayit_zamani_utc, londra_zamani, bolge_id, bolge_adi,
                                 alan, metrik_etiketi, birim, seviye, tespit_yontemi, z_skoru,
-                                olculen_deger, referans_deger, esik_etiketi, aciklama, test_enjekte
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                olculen_deger, referans_deger, esik_etiketi, aciklama, test_enjekte,
+                                durum, baslangic_zamani_utc, bitis_zamani_utc, sure_sn, pik_deger,
+                                tekrar_sayisi, gruplu, etkilenen_bolge_sayisi,
+                                iliskili_alanlar_json, etkilenen_bolgeler_json
+                            ) VALUES (
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                            )
                             """,
-                            (al_row[0], *al_row),
+                            (
+                                al_row[0],  # EXISTS uyari_id
+                                al_row[1],  # kayit_zamani_utc
+                                al_row[2],  # londra_zamani
+                                al_row[4],  # bolge_adi
+                                al_row[8],  # seviye
+                                al_row[9],  # tespit_yontemi
+                                al_row[10],  # z_skoru
+                                al_row[11],  # olculen_deger
+                                al_row[13],  # esik_etiketi
+                                al_row[14],  # aciklama
+                                al_row[15],  # test_enjekte
+                                al_row[16],  # durum
+                                al_row[18],  # bitis_zamani_utc
+                                al_row[19],  # sure_sn
+                                al_row[20],  # pik_deger
+                                al_row[21],  # tekrar_sayisi
+                                al_row[22],  # gruplu
+                                al_row[23],  # etkilenen_bolge_sayisi
+                                al_row[24],  # iliskili_alanlar_json
+                                al_row[25],  # etkilenen_bolgeler_json
+                                al_row[0],  # WHERE uyari_id
+                                *al_row,    # INSERT 26 cols
+                            ),
                         )
 
                     cur.execute(
@@ -712,7 +828,17 @@ _TABLE_DDL_STATEMENTS: list[str] = [
         referans_deger FLOAT NULL,
         esik_etiketi NVARCHAR(128) NULL,
         aciklama NVARCHAR(512) NULL,
-        test_enjekte BIT NOT NULL DEFAULT 0
+        test_enjekte BIT NOT NULL DEFAULT 0,
+        durum NVARCHAR(24) NOT NULL DEFAULT N'active',
+        baslangic_zamani_utc DATETIME2 NULL,
+        bitis_zamani_utc DATETIME2 NULL,
+        sure_sn INT NOT NULL DEFAULT 0,
+        pik_deger FLOAT NULL,
+        tekrar_sayisi INT NOT NULL DEFAULT 1,
+        gruplu BIT NOT NULL DEFAULT 0,
+        etkilenen_bolge_sayisi INT NOT NULL DEFAULT 1,
+        iliskili_alanlar_json NVARCHAR(256) NULL,
+        etkilenen_bolgeler_json NVARCHAR(MAX) NULL
     );
     """,
     """
@@ -779,6 +905,33 @@ _INDEX_DDL_STATEMENTS: list[str] = [
     """,
 ]
 
+_COLUMN_ADDITIONS: list[tuple[str, str, str]] = [
+    ("anomali_uyarilari", "durum", "NVARCHAR(24) NOT NULL DEFAULT N'resolved'"),
+    ("anomali_uyarilari", "baslangic_zamani_utc", "DATETIME2 NULL"),
+    ("anomali_uyarilari", "bitis_zamani_utc", "DATETIME2 NULL"),
+    ("anomali_uyarilari", "sure_sn", "INT NOT NULL DEFAULT 0"),
+    ("anomali_uyarilari", "pik_deger", "FLOAT NULL"),
+    ("anomali_uyarilari", "tekrar_sayisi", "INT NOT NULL DEFAULT 1"),
+    ("anomali_uyarilari", "gruplu", "BIT NOT NULL DEFAULT 0"),
+    ("anomali_uyarilari", "etkilenen_bolge_sayisi", "INT NOT NULL DEFAULT 1"),
+    ("anomali_uyarilari", "iliskili_alanlar_json", "NVARCHAR(256) NULL"),
+    ("anomali_uyarilari", "etkilenen_bolgeler_json", "NVARCHAR(MAX) NULL"),
+]
+
+
+def _build_column_addition_statements() -> list[str]:
+    """Generate idempotent ALTER TABLE ADD statements for backwards-compatible schema evolution."""
+    return [
+        f"""
+        IF COL_LENGTH(N'dbo.{table}', N'{col}') IS NULL
+        BEGIN
+            ALTER TABLE dbo.{table} ADD {col} {col_def};
+        END;
+        """
+        for table, col, col_def in _COLUMN_ADDITIONS
+    ]
+
+
 _VIEW_DDL_STATEMENTS: list[str] = [
     *[f"DROP VIEW IF EXISTS dbo.{legacy_view};" for legacy_view in _LEGACY_VIEWS],
     """
@@ -797,13 +950,19 @@ _VIEW_DDL_STATEMENTS: list[str] = [
     CREATE OR ALTER VIEW dbo.vw_son_uyarilar AS
     SELECT
         londra_zamani AS zaman_londra,
+        durum,
         bolge_adi AS bolge,
         alan,
         seviye,
         metrik_etiketi AS metrik,
         olculen_deger,
+        pik_deger,
         birim,
         referans_deger AS normal_deger,
+        sure_sn,
+        tekrar_sayisi,
+        gruplu,
+        etkilenen_bolge_sayisi,
         tespit_yontemi AS yontem,
         z_skoru,
         aciklama
@@ -844,6 +1003,7 @@ _DDL_STATEMENTS: list[str] = (
     _build_table_migration_statements()
     + _TABLE_DDL_STATEMENTS
     + _build_column_migration_statements()
+    + _build_column_addition_statements()
     + _build_index_migration_statements()
     + _INDEX_DDL_STATEMENTS
     + _VIEW_DDL_STATEMENTS

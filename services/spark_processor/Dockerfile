@@ -17,7 +17,7 @@ RUN python3 -c "open('/tmp/prefetch.py', 'w').write('from pyspark.sql import Spa
   cp /tmp/.ivy2/jars/*.jar /opt/spark/jars/ && \
   rm -rf /tmp/.ivy2 /tmp/prefetch.py
 
-COPY streaming_app.py mssql_sink.py ./
+COPY streaming_app.py mssql_sink.py anomaly_engine.py ./
 
 ENV PYTHONUNBUFFERED=1
 ENV PYSPARK_PYTHON=python3
