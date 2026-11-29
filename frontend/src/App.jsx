@@ -171,7 +171,10 @@ export default function App() {
         {activeTab === 'history' && <HistoryView />}
 
         {activeTab === 'districts' && (
-          <DistrictView districts={liveState?.districts} />
+          <DistrictView
+            districts={liveState?.districts}
+            isLive={connected && !isOffline}
+          />
         )}
       </main>
     </div>

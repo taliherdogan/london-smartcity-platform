@@ -12,7 +12,7 @@ const STATUS_FILTERS = [
 
 const PAGE_SIZE_OPTIONS = [6, 12]
 
-function DistrictView({ districts = [] }) {
+function DistrictView({ districts = [], isLive = true }) {
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
   const [pageSize, setPageSize] = useState(6)
@@ -167,8 +167,14 @@ function DistrictView({ districts = [] }) {
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="inline-flex items-center gap-2 text-xs font-extrabold text-slate-800">
             <span className="relative flex h-2.5 w-2.5">
-              <span className="live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
+              {isLive && (
+                <span className="live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+              )}
+              <span
+                className={`relative inline-flex h-2.5 w-2.5 rounded-full ${
+                  isLive ? 'bg-emerald-500' : 'bg-slate-400'
+                }`}
+              />
             </span>
             Londra {districts.length} Bölge Özeti:
           </span>
@@ -237,6 +243,7 @@ function DistrictView({ districts = [] }) {
                 key={d.district_id}
                 district={d}
                 stats={stats}
+                isLive={isLive}
               />
             ))}
           </div>
@@ -322,7 +329,11 @@ function DistrictView({ districts = [] }) {
 
       {/* Comparison Charts with User Selector */}
       {chartData.length > 0 && chartInsights && (
-        <DistrictComparisonPanel chartData={chartData} chartInsights={chartInsights} />
+        <DistrictComparisonPanel
+          chartData={chartData}
+          chartInsights={chartInsights}
+          isLive={isLive}
+        />
       )}
     </div>
   )

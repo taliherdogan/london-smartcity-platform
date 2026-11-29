@@ -8,7 +8,7 @@ import {
   getTrafficLevel,
 } from './districtHelpers'
 
-function DistrictCard({ district: d, stats }) {
+function DistrictCard({ district: d, stats, isLive = true }) {
   const hasTfLDisruption = (d.tfl_disruptions || 0) > 0
   const isCritical = d.status === 'critical'
   const isWarning = d.status === 'warning'
@@ -90,7 +90,7 @@ function DistrictCard({ district: d, stats }) {
         </div>
         <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold ${badge}`}>
           <span className="relative flex h-2 w-2">
-            {isAlert && (
+            {isAlert && isLive && (
               <span className={`live-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${badgeDot}`} />
             )}
             <span className={`relative inline-flex h-2 w-2 rounded-full ${badgeDot}`} />
@@ -203,6 +203,15 @@ function DistrictCard({ district: d, stats }) {
           </div>
         </div>
       </div>
+
+      {isLive && (
+        <div className="mt-3 flex items-center justify-end">
+          <span className="inline-flex shrink-0 items-center gap-1.5 text-[10px] font-bold text-emerald-600">
+            <span className="inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+            Canlı
+          </span>
+        </div>
+      )}
     </div>
   )
 }

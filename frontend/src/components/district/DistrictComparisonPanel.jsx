@@ -161,7 +161,16 @@ function TempChartTooltip({ active, payload, avgTemp }) {
   )
 }
 
-function DistrictComparisonPanel({ chartData, chartInsights }) {
+function LiveBadge() {
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 text-[10px] font-bold text-emerald-600">
+      <span className="inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+      Canlı
+    </span>
+  )
+}
+
+function DistrictComparisonPanel({ chartData, chartInsights, isLive = true }) {
   const [activeChart, setActiveChart] = useState('traffic')
 
   const switcherItems = [
@@ -317,7 +326,10 @@ function DistrictComparisonPanel({ chartData, chartInsights }) {
               <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-blue-600" />Orta (22–32)</span>
               <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />Akıcı (32+)</span>
             </div>
-            <span className="inline-flex items-center gap-1.5 text-slate-400"><span className="w-4 border-t-2 border-dashed border-slate-400" />Şehir ort.</span>
+            <div className="flex items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 text-slate-400"><span className="w-4 border-t-2 border-dashed border-slate-400" />Şehir ort.</span>
+              {isLive && <LiveBadge />}
+            </div>
           </div>
         </div>
       )}
@@ -401,9 +413,12 @@ function DistrictComparisonPanel({ chartData, chartInsights }) {
           <div className="mt-3 border-t border-slate-100 pt-3">
             <div className="mb-1.5 flex items-center justify-between text-[11px]">
               <span className="font-semibold text-slate-600">Londra Enerji Dağılım Payı</span>
-              <span className="font-mono text-[10px] font-semibold text-slate-400">
-                Bölge Ort: {Math.round(chartInsights.avgEnergy).toLocaleString('tr-TR')} MW
-              </span>
+              <div className="flex items-center gap-3">
+                <span className="font-mono text-[10px] font-semibold text-slate-400">
+                  Bölge Ort: {Math.round(chartInsights.avgEnergy).toLocaleString('tr-TR')} MW
+                </span>
+                {isLive && <LiveBadge />}
+              </div>
             </div>
             <div className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-slate-100">
               {chartInsights.energyRanked.map((item, idx) => {
@@ -516,7 +531,10 @@ function DistrictComparisonPanel({ chartData, chartInsights }) {
               <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-orange-500" />Kötü (61–80)</span>
               <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-rose-500" />Çok Kötü (80+)</span>
             </div>
-            <span className="inline-flex items-center gap-1.5 text-slate-400"><span className="w-4 border-t-2 border-dashed border-emerald-600" />Şehir ort.</span>
+            <div className="flex items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 text-slate-400"><span className="w-4 border-t-2 border-dashed border-emerald-600" />Şehir ort.</span>
+              {isLive && <LiveBadge />}
+            </div>
           </div>
         </div>
       )}
@@ -601,7 +619,10 @@ function DistrictComparisonPanel({ chartData, chartInsights }) {
               <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />Ilık (13–23°C)</span>
               <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-orange-500" />Sıcak (23°C+)</span>
             </div>
-            <span className="inline-flex items-center gap-1.5 text-slate-400"><span className="w-4 border-t-2 border-dashed border-cyan-600" />Şehir ort.</span>
+            <div className="flex items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 text-slate-400"><span className="w-4 border-t-2 border-dashed border-cyan-600" />Şehir ort.</span>
+              {isLive && <LiveBadge />}
+            </div>
           </div>
         </div>
       )}
