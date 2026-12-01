@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +27,7 @@ try:
 except ImportError:  # pragma: no cover - optional in slim unit-test environments
     pymssql = None  # type: ignore[assignment]
 
+from energy_model import compute_district_loads_mw
 from history_service import (
     DEFAULT_LONDON_FREE_FLOW_KMH,
     LONDON_ENERGY_SHARE,
@@ -80,6 +82,33 @@ def get_backfill_status() -> dict[str, Any]:
         "last_result": _BACKFILL_STATUS["last_result"],
         "last_error": _BACKFILL_STATUS["last_error"],
     }
+
+
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _statistical_status(value: float, series: list[float], *, min_floor: float = 0.5) -> str:
+    """Classify a historical observation via Robust MAD Z-Score (non-rule-based)."""
+    if len(series) < 6:
+        return "normal"
+    med = _median(series)
+    mad = _median([abs(x - med) for x in series])
+    mean = sum(series) / len(series)
+    std = math.sqrt(sum((x - mean) ** 2 for x in series) / len(series))
+    floor = max(abs(med) * 0.04, min_floor)
+    sigma = max(1.4826 * mad, std * 0.5, floor)
+    z = abs(value - med) / sigma
+    if z >= 4.2:
+        return "critical"
+    if z >= 3.0:
+        return "warning"
+    return "normal"
 
 
 def _london_naive_to_utc_naive(lon_naive: datetime) -> datetime:
@@ -156,11 +185,32 @@ def _inspect_existing_mssql_coverage(
     """Query existing live and API backfill rows in MSSQL for idempotent sync."""
     live_hours: dict[str, set[str]] = defaultdict(set)
     api_hours: dict[str, set[str]] = defaultdict(set)
+    district_hours: dict[str, set[str]] = defaultdict(set)
 
     conn = None
     try:
         conn = _connect_rw(timeout=10)
         with conn.cursor(as_dict=True) as cur:
+            cur.execute(
+                """
+                SELECT
+                    DATEADD(HOUR, DATEDIFF(HOUR, 0, londra_zamani), 0) AS hour_bucket,
+                    alan AS domain,
+                    COUNT(DISTINCT bolge_id) AS district_cnt
+                FROM dbo.bolge_olcumleri
+                WHERE londra_zamani >= %s AND londra_zamani <= %s
+                GROUP BY DATEADD(HOUR, DATEDIFF(HOUR, 0, londra_zamani), 0), alan
+                """,
+                (window_start_lon, window_end_lon),
+            )
+            for row in cur.fetchall() or []:
+                hb = row.get("hour_bucket")
+                dom = str(row.get("domain") or "")
+                cnt = int(row.get("district_cnt") or 0)
+                if not isinstance(hb, datetime) or dom not in VALID_DOMAINS or cnt <= 0:
+                    continue
+                district_hours[hb.strftime("%Y-%m-%dT%H:00")].add(dom)
+
             cur.execute(
                 """
                 SELECT
@@ -188,6 +238,7 @@ def _inspect_existing_mssql_coverage(
         return {
             "live_hours": live_hours,
             "api_hours": api_hours,
+            "district_hours": district_hours,
         }
     finally:
         if conn is not None:
@@ -264,11 +315,14 @@ async def _build_api_backfill_rows(
     """Fill remaining missing completed hours using official historical Open APIs."""
     live_hours: dict[str, set[str]] = coverage["live_hours"]
     api_hours: dict[str, set[str]] = coverage["api_hours"]
+    district_hours: dict[str, set[str]] | None = coverage.get("district_hours")
 
     current_hour_floor = now_lon.replace(minute=0, second=0, microsecond=0, tzinfo=None)
     all_hour_keys = build_expected_hour_keys(start_date, end_date, now_lon)
     target_domains = VALID_DOMAINS if allow_traffic_model else ("weather", "air_quality", "energy")
 
+    missing_dom_by_hour: dict[str, set[str]] = {}
+    missing_dist_by_hour: dict[str, set[str]] = {}
     missing_by_hour: dict[str, set[str]] = {}
     for h_key in all_hour_keys:
         h_dt = datetime.strptime(h_key, "%Y-%m-%dT%H:%M")
@@ -281,9 +335,18 @@ async def _build_api_backfill_rows(
             continue
 
         covered = live_hours.get(h_key, set()) | api_hours.get(h_key, set())
-        needed = {d for d in target_domains if d not in covered}
-        if needed:
-            missing_by_hour[h_key] = needed
+        needed_dom = {d for d in target_domains if d not in covered}
+        if include_districts and district_hours is not None:
+            dist_covered = district_hours.get(h_key, set())
+            needed_dist = {d for d in target_domains if d not in dist_covered}
+        else:
+            needed_dist = set(needed_dom) if include_districts else set()
+
+        combined = needed_dom | needed_dist
+        if combined:
+            missing_dom_by_hour[h_key] = needed_dom
+            missing_dist_by_hour[h_key] = needed_dist
+            missing_by_hour[h_key] = combined
 
     if not missing_by_hour:
         return [], [], {"api_hours_filled": 0, "api_sources_used": []}
@@ -323,9 +386,20 @@ async def _build_api_backfill_rows(
     sources_used: set[str] = set()
 
     n_dist = max(len(districts), 1)
+    weather_temp_series = [
+        float(pt["weather"]) for pt in weather_api.values() if pt.get("weather") is not None
+    ]
+    weather_wind_series = [
+        float(pt["wind_speed_ms"]) for pt in weather_api.values() if pt.get("wind_speed_ms") is not None
+    ]
+    aqi_series = [
+        float(pt["air_quality"]) for pt in aqi_api.values() if pt.get("air_quality") is not None
+    ]
 
     for h_key in sorted(missing_by_hour.keys()):
         needed = missing_by_hour[h_key]
+        needed_dom = missing_dom_by_hour.get(h_key, set())
+        needed_dist = missing_dist_by_hour.get(h_key, set())
         h_dt = datetime.strptime(h_key, "%Y-%m-%dT%H:%M")
         rec_utc = _london_naive_to_utc_naive(h_dt)
 
@@ -342,31 +416,38 @@ async def _build_api_backfill_rows(
             precip = float(w_pt.get("precipitation_mm", 0.0))
 
             dist_temps = [round(base_temp + float(d.get("temp_offset_c", 0.0)), 2) for d in districts] or [base_temp]
-            domain_rows.append(
-                (
-                    rec_utc,
-                    h_dt,
-                    BATCH_ID_API_BACKFILL,
-                    "weather",
-                    "temperature_c",
-                    round(sum(dist_temps) / len(dist_temps), 2),
-                    round(min(dist_temps), 2),
-                    round(max(dist_temps), 2),
-                    "°C",
-                    1,
-                    "Open-Meteo Historical Backfill",
-                    json.dumps(
-                        {
-                            "humidity_pct": round(hum, 1),
-                            "wind_speed_ms": round(wind, 2),
-                            "precipitation_mm": round(precip, 2),
-                        },
-                        separators=(",", ":"),
-                    ),
+            if "weather" in needed_dom:
+                domain_rows.append(
+                    (
+                        rec_utc,
+                        h_dt,
+                        BATCH_ID_API_BACKFILL,
+                        "weather",
+                        "temperature_c",
+                        round(sum(dist_temps) / len(dist_temps), 2),
+                        round(min(dist_temps), 2),
+                        round(max(dist_temps), 2),
+                        "°C",
+                        1,
+                        "Open-Meteo Historical Backfill",
+                        json.dumps(
+                            {
+                                "humidity_pct": round(hum, 1),
+                                "wind_speed_ms": round(wind, 2),
+                                "precipitation_mm": round(precip, 2),
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
                 )
-            )
-            if include_districts:
-                w_status = "critical" if wind > 18.0 else ("warning" if (wind > 12.5 or base_temp < 0.0 or base_temp > 30.0) else "normal")
+            if include_districts and "weather" in needed_dist:
+                temp_st = _statistical_status(base_temp, weather_temp_series, min_floor=0.6)
+                wind_st = _statistical_status(wind, weather_wind_series, min_floor=0.8)
+                w_status = (
+                    "critical"
+                    if ("critical" in (temp_st, wind_st))
+                    else ("warning" if ("warning" in (temp_st, wind_st)) else "normal")
+                )
                 for d, t_val in zip(districts, dist_temps):
                     district_rows.append(
                         (
@@ -388,36 +469,44 @@ async def _build_api_backfill_rows(
             filled_hours.add(h_key)
             sources_used.add("Open-Meteo Weather")
 
-        # Air Quality (real Open-Meteo AQI only)
+        # Air Quality (real Open-Meteo AQI only — 4 criteria: PM2.5, PM10, NO2, O3)
         if "air_quality" in needed and aq_pt is not None:
             base_aqi = float(aq_pt["air_quality"])
             pm25 = float(aq_pt.get("pm2_5", 6.0))
             pm10 = float(aq_pt.get("pm10", 11.0))
             no2 = float(aq_pt.get("no2", 16.0))
+            ozone = float(aq_pt.get("ozone", 42.0))
 
             dist_aqis = [round(max(4.0, base_aqi * float(d.get("aqi_factor", 1.0))), 1) for d in districts] or [base_aqi]
-            domain_rows.append(
-                (
-                    rec_utc,
-                    h_dt,
-                    BATCH_ID_API_BACKFILL,
-                    "air_quality",
-                    "european_aqi",
-                    round(sum(dist_aqis) / len(dist_aqis), 2),
-                    round(min(dist_aqis), 2),
-                    round(max(dist_aqis), 2),
-                    "AQI",
-                    1,
-                    "Open-Meteo AQI Historical Backfill",
-                    json.dumps(
-                        {"pm2_5": round(pm25, 2), "pm10": round(pm10, 2), "no2": round(no2, 2)},
-                        separators=(",", ":"),
-                    ),
+            if "air_quality" in needed_dom:
+                domain_rows.append(
+                    (
+                        rec_utc,
+                        h_dt,
+                        BATCH_ID_API_BACKFILL,
+                        "air_quality",
+                        "us_aqi",
+                        round(sum(dist_aqis) / len(dist_aqis), 2),
+                        round(min(dist_aqis), 2),
+                        round(max(dist_aqis), 2),
+                        "AQI",
+                        1,
+                        "Open-Meteo AQI Historical Backfill",
+                        json.dumps(
+                            {
+                                "pm2_5": round(pm25, 2),
+                                "pm10": round(pm10, 2),
+                                "no2": round(no2, 2),
+                                "ozone": round(ozone, 2),
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
                 )
-            )
-            if include_districts:
+            if include_districts and "air_quality" in needed_dist:
+                # Compare unscaled city baseline against city baseline series so high-aqi_factor boroughs are not falsely biased
+                aq_status = _statistical_status(base_aqi, aqi_series, min_floor=2.5)
                 for d, a_val in zip(districts, dist_aqis):
-                    aq_status = "critical" if (a_val > 80.0 or pm25 > 35.0) else ("warning" if (a_val > 60.0 or pm25 > 25.0) else "normal")
                     district_rows.append(
                         (
                             rec_utc,
@@ -438,44 +527,53 @@ async def _build_api_backfill_rows(
             filled_hours.add(h_key)
             sources_used.add("Open-Meteo Air Quality")
 
-        # Energy (real Elexon BMRS + NESO Region 13 only)
+        # Energy (real Elexon BMRS + NESO Region 13 + DESNZ sectoral & HDD/CDD allocation)
         if "energy" in needed and nat_mw is not None:
             london_total_mw = round(float(nat_mw) * LONDON_ENERGY_SHARE, 1)
             carbon = float((neso_pt or {}).get("carbon_intensity_gco2", 180.0))
             ren_pct = float((neso_pt or {}).get("renewable_share_pct", 34.0))
+            temp_for_energy = float(w_pt["weather"]) if w_pt is not None and w_pt.get("weather") is not None else None
 
-            dist_mws = [
-                round(max(50.0, london_total_mw * float(d.get("energy_weight", 1.0 / max(n_dist, 32)))), 2)
-                for d in districts
-            ] or [round(london_total_mw / 32.0, 2)]
+            if districts:
+                loads_map = compute_district_loads_mw(
+                    london_total_mw=london_total_mw,
+                    districts=districts,
+                    hour=h_dt.hour,
+                    weekday=h_dt.weekday(),
+                    default_temp_c=temp_for_energy,
+                )
+                dist_mws = [loads_map[str(d["district_id"])] for d in districts]
+            else:
+                dist_mws = [round(london_total_mw / 32.0, 2)]
 
             has_neso = neso_pt is not None
             en_source = "Elexon BMRS + NESO Historical Backfill" if has_neso else "Elexon BMRS Historical Backfill"
-            domain_rows.append(
-                (
-                    rec_utc,
-                    h_dt,
-                    BATCH_ID_API_BACKFILL,
-                    "energy",
-                    "district_load_mw",
-                    round(sum(dist_mws) / len(dist_mws), 2),
-                    round(min(dist_mws), 2),
-                    round(max(dist_mws), 2),
-                    "MW",
-                    1,
-                    en_source,
-                    json.dumps(
-                        {
-                            "national_load_mw": round(float(nat_mw), 1),
-                            "london_total_mw": london_total_mw,
-                            "renewable_share_pct": round(ren_pct, 1),
-                            "carbon_intensity_gco2": round(carbon, 1),
-                        },
-                        separators=(",", ":"),
-                    ),
+            if "energy" in needed_dom:
+                domain_rows.append(
+                    (
+                        rec_utc,
+                        h_dt,
+                        BATCH_ID_API_BACKFILL,
+                        "energy",
+                        "district_load_mw",
+                        round(sum(dist_mws) / len(dist_mws), 2),
+                        round(min(dist_mws), 2),
+                        round(max(dist_mws), 2),
+                        "MW",
+                        1,
+                        en_source,
+                        json.dumps(
+                            {
+                                "national_load_mw": round(float(nat_mw), 1),
+                                "london_total_mw": london_total_mw,
+                                "renewable_share_pct": round(ren_pct, 1),
+                                "carbon_intensity_gco2": round(carbon, 1),
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
                 )
-            )
-            if include_districts:
+            if include_districts and "energy" in needed_dist:
                 for d, mw_val in zip(districts, dist_mws):
                     district_rows.append(
                         (
@@ -512,28 +610,33 @@ async def _build_api_backfill_rows(
                 sp, cg = _model_historical_traffic(h_dt, DEFAULT_LONDON_FREE_FLOW_KMH, "all", precip_mm, wind_ms)
                 dist_speeds, dist_congs = [sp], [cg]
 
-            domain_rows.append(
-                (
-                    rec_utc,
-                    h_dt,
-                    BATCH_ID_API_BACKFILL,
-                    "traffic",
-                    "avg_speed_kmh",
-                    round(sum(dist_speeds) / len(dist_speeds), 2),
-                    round(min(dist_speeds), 2),
-                    round(max(dist_speeds), 2),
-                    "km/h",
-                    1,
-                    "TfL Diurnal + Historical Weather (Backfill Model)",
-                    json.dumps(
-                        {"congestion_pct": round(sum(dist_congs) / len(dist_congs), 1)},
-                        separators=(",", ":"),
-                    ),
+            if "traffic" in needed_dom:
+                domain_rows.append(
+                    (
+                        rec_utc,
+                        h_dt,
+                        BATCH_ID_API_BACKFILL,
+                        "traffic",
+                        "avg_speed_kmh",
+                        round(sum(dist_speeds) / len(dist_speeds), 2),
+                        round(min(dist_speeds), 2),
+                        round(max(dist_speeds), 2),
+                        "km/h",
+                        1,
+                        "TfL Diurnal + Historical Weather (Backfill Model)",
+                        json.dumps(
+                            {"congestion_pct": round(sum(dist_congs) / len(dist_congs), 1)},
+                            separators=(",", ":"),
+                        ),
+                    )
                 )
-            )
-            if include_districts:
-                for d, sp, cg in zip(districts, dist_speeds, dist_congs):
-                    tr_st = "critical" if (sp < 12.0 or cg > 82.0) else "normal"
+            if include_districts and "traffic" in needed_dist:
+                speed_ratios = [
+                    sp / max(float(d.get("free_flow_kmh", DEFAULT_LONDON_FREE_FLOW_KMH)), 1.0)
+                    for d, sp in zip(districts, dist_speeds)
+                ]
+                for d, sp, ratio in zip(districts, dist_speeds, speed_ratios):
+                    tr_st = _statistical_status(ratio, speed_ratios, min_floor=0.05)
                     district_rows.append(
                         (
                             rec_utc,

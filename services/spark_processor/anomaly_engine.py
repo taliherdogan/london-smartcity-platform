@@ -37,10 +37,11 @@ DOMAIN_LABELS_TR: dict[str, str] = {
 
 DEFAULT_STORM_THRESHOLD = max(2, int(os.getenv("ANOMALY_STORM_THRESHOLD", "4")))
 DEFAULT_RESOLVE_GRACE_BATCHES = max(1, int(os.getenv("ANOMALY_RESOLVE_GRACE_BATCHES", "3")))
+DEFAULT_DEESCALATE_BATCHES = max(1, int(os.getenv("ANOMALY_DEESCALATE_BATCHES", "3")))
 DEFAULT_STALE_TIMEOUT_SEC = float(os.getenv("ANOMALY_STALE_TIMEOUT_SEC", "180.0"))
 MAX_ACTIVE_INCIDENTS = 160
-MAX_RESOLVED_HISTORY = 40
-FEED_LIMIT = 40
+MAX_RESOLVED_HISTORY = 30
+FEED_LIMIT = 30
 
 
 def _parse_iso_epoch(ts_iso: str) -> float:
@@ -54,6 +55,21 @@ def _parse_iso_epoch(ts_iso: str) -> float:
         return dt.timestamp()
     except Exception:
         return datetime.now(timezone.utc).timestamp()
+
+
+def _resolved_sort_epoch(al: dict[str, Any]) -> float:
+    raw = str(al.get("resolved_at") or al.get("last_seen_at") or al.get("timestamp") or "").strip()
+    if not raw:
+        return 0.0
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
 
 
 def _is_more_extreme(new_val: float, current_peak: float, direction: str) -> bool:
@@ -77,7 +93,9 @@ class AnomalyEngine:
         resolve_grace_batches: int = DEFAULT_RESOLVE_GRACE_BATCHES,
         stale_timeout_sec: float = DEFAULT_STALE_TIMEOUT_SEC,
         feed_limit: int = FEED_LIMIT,
+        deescalate_batches: int = DEFAULT_DEESCALATE_BATCHES,
     ) -> None:
+        self.deescalate_batches = max(1, int(deescalate_batches))
         self.storm_threshold = max(2, int(storm_threshold))
         self.resolve_grace_batches = max(1, int(resolve_grace_batches))
         self.stale_timeout_sec = max(15.0, float(stale_timeout_sec))
@@ -89,6 +107,24 @@ class AnomalyEngine:
     def reset(self) -> None:
         self.active_incidents.clear()
         self.resolved_history.clear()
+
+    def _sort_resolved_history(self) -> None:
+        """Keep resolved incidents ordered newest-resolved-first (stable on ties)."""
+        if not self.resolved_history:
+            return
+        ordered = sorted(self.resolved_history, key=_resolved_sort_epoch, reverse=True)
+        deduped: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in ordered:
+            aid = str(item.get("alert_id") or "")
+            if aid and aid in seen_ids:
+                continue
+            if aid:
+                seen_ids.add(aid)
+            deduped.append(item)
+            if len(deduped) >= MAX_RESOLVED_HISTORY:
+                break
+        self.resolved_history = deque(deduped, maxlen=MAX_RESOLVED_HISTORY)
 
     def export_state(self) -> dict[str, Any]:
         """Export bounded state for Redis / MSSQL persistence across restarts."""
@@ -154,12 +190,26 @@ class AnomalyEngine:
                 else:
                     self.resolved_history.append(item)
 
+        self._sort_resolved_history()
+
     @staticmethod
     def _key_from_alert(al: dict[str, Any]) -> str:
         if al.get("is_grouped"):
             return f"london_wide|{al.get('domain', 'unknown')}"
         if al.get("domain") == "composite":
-            rule = al.get("correlation_rule") or "composite"
+            rule = al.get("correlation_rule")
+            if not rule:
+                rel = set(str(x) for x in (al.get("related_domains") or []))
+                if len(rel) >= 3:
+                    rule = "multi_domain_stress"
+                elif rel == {"weather", "traffic"}:
+                    rule = "weather_traffic"
+                elif rel == {"traffic", "air_quality"}:
+                    rule = "traffic_air_quality"
+                elif rel == {"weather", "energy"}:
+                    rule = "weather_energy"
+                else:
+                    rule = "composite"
             return f"{al.get('district_id', 'unknown')}|composite:{rule}"
         return f"{al.get('district_id', 'unknown')}|{al.get('domain', 'unknown')}"
 
@@ -186,10 +236,10 @@ class AnomalyEngine:
         extra = f" +{count - 3} bölge" if count > 3 else ""
 
         methods = {str(h.get("method") or "") for h in hits if h.get("method")}
-        if len(methods) > 1 or any("Hibrit" in m for m in methods):
-            method = "Şehir Geneli Kümeleme (Hibrit)"
+        if len(methods) > 1 or any("Mekansal" in m for m in methods):
+            method = "Şehir Geneli Kümeleme (Adaptif İstatistik)"
         else:
-            base_m = next(iter(methods), "Eşik Kuralı")
+            base_m = next(iter(methods), "Adaptif İstatistik")
             method = f"Şehir Geneli Kümeleme ({base_m})"
 
         return {
@@ -285,7 +335,7 @@ class AnomalyEngine:
                 }
                 continue
 
-            if "weather" in doms and "traffic" in doms:
+            if "weather" in doms and "traffic" in doms and dom_map["traffic"].get("direction") == "low":
                 w = dom_map["weather"]
                 t = dom_map["traffic"]
                 sev = "critical" if _max_sev(["weather", "traffic"]) == "critical" else "warning"
@@ -315,7 +365,12 @@ class AnomalyEngine:
                     "correlation_rule": "weather_traffic",
                 }
 
-            if "traffic" in doms and "air_quality" in doms:
+            if (
+                "traffic" in doms
+                and "air_quality" in doms
+                and dom_map["traffic"].get("direction") == "low"
+                and dom_map["air_quality"].get("direction") == "high"
+            ):
                 t = dom_map["traffic"]
                 aq = dom_map["air_quality"]
                 sev = "critical" if _max_sev(["traffic", "air_quality"]) == "critical" else "warning"
@@ -345,7 +400,7 @@ class AnomalyEngine:
                     "correlation_rule": "traffic_air_quality",
                 }
 
-            if "weather" in doms and "energy" in doms:
+            if "weather" in doms and "energy" in doms and dom_map["energy"].get("direction") == "high":
                 w = dom_map["weather"]
                 e = dom_map["energy"]
                 sev = "critical" if _max_sev(["weather", "energy"]) == "critical" else "warning"
@@ -456,6 +511,7 @@ class AnomalyEngine:
                     "is_grouped": bool(cand.get("is_grouped")),
                     "affected_count": int(cand.get("affected_count") or 1),
                     "affected_districts": list(cand.get("affected_districts") or []),
+                    "affected_roads": list(cand.get("affected_roads") or []),
                     "related_domains": list(cand.get("related_domains") or []),
                     "correlation_rule": cand.get("correlation_rule"),
                     "_normal_streak": 0,
@@ -468,9 +524,25 @@ class AnomalyEngine:
             else:
                 prev_sev = str(existing["severity"])
                 new_sev = str(cand["severity"])
-                escalated = SEVERITY_ORDER.get(new_sev, 0) > SEVERITY_ORDER.get(prev_sev, 0)
+                new_rank = SEVERITY_ORDER.get(new_sev, 0)
+                prev_rank = SEVERITY_ORDER.get(prev_sev, 0)
+                escalated = new_rank > prev_rank
+                sev_changed = False
                 if escalated:
+                    # Condition worsened: raise severity immediately.
                     existing["severity"] = new_sev
+                    existing["_lower_streak"] = 0
+                    sev_changed = True
+                elif new_rank < prev_rank:
+                    # Condition improved: severity follows the CURRENT state, but only after
+                    # several consecutive lower-severity batches (hysteresis, avoids flapping).
+                    existing["_lower_streak"] = int(existing.get("_lower_streak", 0)) + 1
+                    if existing["_lower_streak"] >= self.deescalate_batches:
+                        existing["severity"] = new_sev
+                        existing["_lower_streak"] = 0
+                        sev_changed = True
+                else:
+                    existing["_lower_streak"] = 0
 
                 existing["timestamp"] = ts_iso
                 existing["last_seen_at"] = ts_iso
@@ -481,12 +553,32 @@ class AnomalyEngine:
                 existing["value"] = val
                 existing["z_score"] = round(z_val, 2)
                 existing["message"] = cand.get("message") or existing["message"]
+                if cand.get("affected_roads"):
+                    existing["affected_roads"] = list(cand.get("affected_roads") or [])
                 existing["threshold_label"] = cand.get("threshold_label") or existing["threshold_label"]
                 existing["method"] = cand.get("method") or existing["method"]
                 existing["injected"] = bool(existing.get("injected") or cand.get("injected"))
 
+                new_metric_label = cand.get("metric_label") or existing.get("metric_label") or ""
+                new_unit = cand.get("unit") or existing.get("unit") or ""
+                metric_switched = (
+                    new_metric_label != (existing.get("metric_label") or "")
+                    or new_unit != (existing.get("unit") or "")
+                )
+                existing["metric_label"] = new_metric_label
+                existing["unit"] = new_unit
+                if cand.get("baseline_value") is not None:
+                    existing["baseline_value"] = cand.get("baseline_value")
+                if cand.get("baseline_label"):
+                    existing["baseline_label"] = cand.get("baseline_label")
+                existing["direction"] = direction
+
                 peak_changed = False
-                if isinstance(val, (int, float)) and isinstance(existing.get("peak_value"), (int, float)):
+                if metric_switched:
+                    # Never compare peak values across different physical metrics/units (e.g. °C vs km/s)
+                    existing["peak_value"] = val
+                    peak_changed = True
+                elif isinstance(val, (int, float)) and isinstance(existing.get("peak_value"), (int, float)):
                     if _is_more_extreme(float(val), float(existing["peak_value"]), direction):
                         existing["peak_value"] = val
                         peak_changed = True
@@ -506,7 +598,7 @@ class AnomalyEngine:
                     existing["affected_districts"] = list(cand.get("affected_districts") or [])
                     existing["district_name"] = cand["district_name"]
 
-                if escalated or peak_changed or group_changed or (existing["occurrence_count"] % 5 == 0):
+                if escalated or sev_changed or peak_changed or group_changed or (existing["occurrence_count"] % 5 == 0):
                     changed_alerts.append(_public_incident(existing))
 
         # 4. Evaluate hysteresis / auto-resolution for active incidents not triggered in this batch
@@ -547,12 +639,15 @@ class AnomalyEngine:
             inc["status"] = "resolved"
             inc["resolved_at"] = ts_iso
             inc["last_seen_at"] = ts_iso
+            inc["timestamp"] = ts_iso
             inc["duration_sec"] = max(1, int(round(now_epoch - float(inc.get("_started_epoch", now_epoch)))))
             public_copy = _public_incident(inc)
             self.resolved_history.appendleft(public_copy)
             changed_alerts.append(public_copy)
 
-        # 5. Build ordered feed (active incidents first by severity/start time for stable UI order, then recent resolved)
+        self._sort_resolved_history()
+
+        # 5. Build ordered feed (active incidents first by severity/start time for stable UI order, then most recently resolved first)
         active_sorted = sorted(
             (_public_incident(inc) for inc in self.active_incidents.values()),
             key=lambda al: (
@@ -565,6 +660,7 @@ class AnomalyEngine:
             reverse=True,
         )
         feed_alerts = (active_sorted + list(self.resolved_history))[: self.feed_limit]
+        feed_resolved = [al for al in feed_alerts if al.get("status") == "resolved"]
 
         alert_summary = {
             "active_total": len(active_sorted),
@@ -572,7 +668,7 @@ class AnomalyEngine:
             "active_warning": sum(1 for al in active_sorted if al.get("severity") != "critical"),
             "active_composite": sum(1 for al in active_sorted if al.get("domain") == "composite"),
             "active_grouped": sum(1 for al in active_sorted if al.get("is_grouped")),
-            "resolved_recent": len(self.resolved_history),
+            "resolved_recent": len(feed_resolved),
         }
 
         return {

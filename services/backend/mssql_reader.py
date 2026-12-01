@@ -11,7 +11,7 @@ import json
 import logging
 import os
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 try:
@@ -66,6 +66,7 @@ def read_mssql_hourly(
         "available": False,
         "records_read": 0,
         "domains_hours": {"traffic": 0, "weather": 0, "air_quality": 0, "energy": 0},
+        "hour_sources": {},
     }
     if not is_mssql_enabled():
         return {}, stats
@@ -76,8 +77,8 @@ def read_mssql_hourly(
     conn = None
     try:
         conn = _connect(timeout=5)
-        stats["available"] = True
         hourly_by_key: dict[str, dict[str, float]] = defaultdict(dict)
+        hour_sources: dict[str, dict[str, str]] = defaultdict(dict)
 
         with conn.cursor(as_dict=True) as cur:
             if district_id == "all":
@@ -94,7 +95,8 @@ def read_mssql_hourly(
                                 / NULLIF(SUM(CAST(olay_sayisi AS FLOAT)), 0),
                             AVG(ortalama_deger)
                         ) AS mean_val,
-                        SUM(CAST(olay_sayisi AS BIGINT)) AS rec_count
+                        SUM(CAST(olay_sayisi AS BIGINT)) AS rec_count,
+                        MAX(CASE WHEN batch_no >= 0 THEN 1 ELSE 0 END) AS has_live
                     FROM dbo.alan_ozetleri
                     WHERE londra_zamani >= %s AND londra_zamani < %s
                     GROUP BY DATEADD(HOUR, DATEDIFF(HOUR, 0, londra_zamani), 0), alan
@@ -115,7 +117,8 @@ def read_mssql_hourly(
                                 / NULLIF(SUM(CAST(olay_sayisi AS FLOAT)), 0),
                             AVG(ortalama_deger)
                         ) AS mean_val,
-                        SUM(CAST(olay_sayisi AS BIGINT)) AS rec_count
+                        SUM(CAST(olay_sayisi AS BIGINT)) AS rec_count,
+                        MAX(CASE WHEN batch_no >= 0 THEN 1 ELSE 0 END) AS has_live
                     FROM dbo.bolge_olcumleri
                     WHERE londra_zamani >= %s AND londra_zamani < %s AND bolge_id = %s
                     GROUP BY DATEADD(HOUR, DATEDIFF(HOUR, 0, londra_zamani), 0), alan
@@ -131,12 +134,18 @@ def read_mssql_hourly(
                     continue
                 hour_key = hb.strftime("%Y-%m-%dT%H:00") if isinstance(hb, datetime) else str(hb)[:13] + ":00"
                 hourly_by_key[hour_key][dom] = round(float(val), 2)
+                # Default to "live" if has_live is omitted (e.g. legacy mock rows)
+                has_live = row.get("has_live")
+                hour_sources[hour_key][dom] = "backfill" if has_live == 0 else "live"
                 stats["domains_hours"][dom] += 1
                 stats["records_read"] += int(row.get("rec_count") or 0)
 
+        stats["available"] = True
+        stats["hour_sources"] = dict(hour_sources)
         return dict(hourly_by_key), stats
     except Exception as exc:
         logger.debug("Non-fatal MSSQL hourly query warning: %s", exc)
+        stats["available"] = False
         return {}, stats
     finally:
         if conn is not None:
@@ -173,7 +182,6 @@ def get_storage_summary() -> dict[str, Any]:
     conn = None
     try:
         conn = _connect(timeout=4)
-        base["connected"] = True
         with conn.cursor(as_dict=True) as cur:
             cur.execute(
                 """
@@ -255,10 +263,12 @@ def get_storage_summary() -> dict[str, Any]:
                     base["cumulative_events"] = int(st.get("cumulative_events") or 0)
                     base["cumulative_alerts"] = int(st.get("cumulative_alerts") or 0)
 
+        base["connected"] = True
         return base
     except Exception as exc:
         logger.debug("MSSQL storage summary unavailable: %s", exc)
-        base["error"] = str(exc)
+        base["connected"] = False
+        base["error"] = "MSSQL unavailable"
         return base
     finally:
         if conn is not None:
@@ -352,9 +362,11 @@ def query_saved_snapshots(
             rows: list[dict[str, Any]] = []
             for r in cur.fetchall() or []:
                 item = dict(r)
-                for ts_col in ("recorded_at", "london_time"):
-                    if isinstance(item.get(ts_col), datetime):
-                        item[ts_col] = item[ts_col].isoformat()
+                if isinstance(item.get("recorded_at"), datetime):
+                    dt = item["recorded_at"]
+                    item["recorded_at"] = (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).isoformat()
+                if isinstance(item.get("london_time"), datetime):
+                    item["london_time"] = item["london_time"].isoformat()
                 rows.append(item)
             return rows
     except Exception as exc:
@@ -440,9 +452,12 @@ def query_saved_alerts(
             rows: list[dict[str, Any]] = []
             for r in cur.fetchall() or []:
                 item = dict(r)
-                for ts_col in ("recorded_at", "london_time", "started_at", "resolved_at"):
+                for ts_col in ("recorded_at", "started_at", "resolved_at"):
                     if isinstance(item.get(ts_col), datetime):
-                        item[ts_col] = item[ts_col].isoformat()
+                        dt = item[ts_col]
+                        item[ts_col] = (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).isoformat()
+                if isinstance(item.get("london_time"), datetime):
+                    item["london_time"] = item["london_time"].isoformat()
                 item["injected"] = bool(item.get("injected"))
                 item["is_grouped"] = bool(item.get("is_grouped"))
                 item["status"] = str(item.get("status") or "resolved")

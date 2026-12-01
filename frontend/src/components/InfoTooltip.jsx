@@ -121,11 +121,9 @@ export default function InfoTooltip({
   const handleClick = (e) => {
     e.stopPropagation()
     clearCloseTimer()
-    setPinned((prev) => {
-      const next = !prev
-      setOpen(next)
-      return next
-    })
+    const next = !pinned
+    setPinned(next)
+    setOpen(next)
   }
 
   const popover =

@@ -17,7 +17,7 @@ RUN python3 -c "open('/tmp/prefetch.py', 'w').write('from pyspark.sql import Spa
   cp /tmp/.ivy2/jars/*.jar /opt/spark/jars/ && \
   rm -rf /tmp/.ivy2 /tmp/prefetch.py
 
-COPY streaming_app.py mssql_sink.py anomaly_engine.py ./
+COPY streaming_app.py mssql_sink.py anomaly_engine.py statistical_detector.py ./
 
 ENV PYTHONUNBUFFERED=1
 ENV PYSPARK_PYTHON=python3
@@ -25,4 +25,4 @@ ENV PYSPARK_DRIVER_PYTHON=python3
 ENV SPARK_MASTER=local[4]
 ENV SPARK_DRIVER_MEMORY=1280m
 
-CMD ["sh", "-c", "mkdir -p /tmp/spark-spill/local /tmp/spark-spill/checkpoints && exec /opt/spark/bin/spark-submit --master \"${SPARK_MASTER}\" --driver-memory \"${SPARK_DRIVER_MEMORY}\" --conf \"spark.driver.extraJavaOptions=-XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:InitiatingHeapOccupancyPercent=35 -XX:MaxDirectMemorySize=256m -XX:MaxMetaspaceSize=256m -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/tmp/spark-spill\" /app/streaming_app.py"]
+CMD ["sh", "-c", "mkdir -p /tmp/spark-spill/local /tmp/spark-spill/checkpoints && rm -f /tmp/spark-spill/*.hprof && exec /opt/spark/bin/spark-submit --master \"${SPARK_MASTER}\" --driver-memory \"${SPARK_DRIVER_MEMORY}\" --conf \"spark.driver.extraJavaOptions=-XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:InitiatingHeapOccupancyPercent=35 -XX:MaxDirectMemorySize=256m -XX:MaxMetaspaceSize=256m -XX:+ExitOnOutOfMemoryError\" /app/streaming_app.py"]

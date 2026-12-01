@@ -38,10 +38,16 @@ except ImportError:
 
 
 from api_poller import (
-    LONDON_ENERGY_SHARE,
+    compute_us_aqi,
     default_baselines,
     london_diurnal_traffic_factor,
     poll_all_sources,
+)
+from energy_model import (
+    LONDON_ENERGY_SHARE,
+    MIN_DISTRICT_LOAD_MW,
+    compute_district_loads_mw,
+    london_local_hour_weekday,
 )
 
 logging.basicConfig(
@@ -71,11 +77,13 @@ REDIS_ANOMALY_KEY = "smartcity:control:anomaly"
 REDIS_INFRA_GEN_KEY = "smartcity:infra:generator"
 REDIS_INTERNET_KEY = "smartcity:infra:internet"
 INTERNET_CHECK_INTERVAL = float(os.getenv("INTERNET_CHECK_INTERVAL_SEC", "3.0"))
+# Use pure IP literals so socket.create_connection never blocks on glibc getaddrinfo() DNS retries
 INTERNET_PROBE_HOSTS = (
     ("1.1.1.1", 443),
     ("8.8.8.8", 443),
-    ("api.open-meteo.com", 443),
+    ("9.9.9.9", 443),
 )
+HEALTH_FILE = "/tmp/generator_healthy"
 
 RUN_PREFIX = uuid.uuid4().hex[:4]
 shared_lock = threading.Lock()
@@ -83,9 +91,17 @@ live_baselines: dict[str, dict[str, Any]] = default_baselines()
 active_anomaly: dict[str, Any] | None = None
 stop_event = threading.Event()
 internet_online = threading.Event()
-internet_online.set()
+initial_probe_done = threading.Event()
 first_poll_done = threading.Event()
 poll_now_event = threading.Event()
+
+
+def _touch_health() -> None:
+    try:
+        with open(HEALTH_FILE, "w", encoding="utf-8") as fh:
+            fh.write(str(int(time.time())))
+    except OSError:
+        pass
 
 
 def _handle_signal(signum: int, _frame: Any) -> None:
@@ -129,19 +145,22 @@ def _has_internet_access() -> bool:
 
 def connectivity_loop(r: redis.Redis) -> None:
     """Monitor internet connectivity and pause/resume pipeline processing immediately."""
-    was_online = True
+    was_online: bool | None = None
     while not stop_event.is_set():
         is_online = _has_internet_access()
         if is_online:
             internet_online.set()
-            if not was_online:
+            if was_online is False:
                 logger.info("Internet connectivity RESTORED — resuming live API polling and data processing.")
+                poll_now_event.set()
+            elif was_online is None:
                 poll_now_event.set()
         else:
             internet_online.clear()
-            if was_online:
+            if was_online is not False:
                 logger.warning("Internet connectivity LOST — pausing data generation and stream processing.")
         was_online = is_online
+        initial_probe_done.set()
 
         try:
             r.set(
@@ -215,10 +234,12 @@ def build_event(
     now_iso: str,
     diurnal: float,
     tfl_cache: dict[str, tuple[float, int]],
+    energy_load_cache: dict[str, float] | None = None,
+    sensor_stride: int = 128,
 ) -> dict[str, Any]:
     base = baselines[domain]
     did = district["district_id"]
-    sensor_idx = (seq & 3) + 1
+    sensor_idx = ((seq // max(1, sensor_stride)) & 3) + 1
     sensor_id = f"LON-{domain[:3].upper()}-{district['_short_id']}-{sensor_idx:02d}"
 
     is_injected = (
@@ -291,35 +312,46 @@ def build_event(
             base_pm25 = float(dist_aq["pm2_5"])
             base_pm10 = float(dist_aq["pm10"])
             base_no2 = float(dist_aq["no2"])
+            base_ozone = float(dist_aq.get("ozone", base["secondary"].get("ozone", 44.0)))
         else:
             factor = float(district.get("aqi_factor", 1.0))
             base_aqi = float(base["value"]) * factor
             base_pm25 = float(base["secondary"].get("pm2_5", 6.0)) * factor
             base_pm10 = float(base["secondary"].get("pm10", 11.0)) * factor
             base_no2 = float(base["secondary"].get("no2", 16.0)) * factor
+            base_ozone = float(base["secondary"].get("ozone", 44.0))
 
-        aqi = base_aqi + random.gauss(0, 0.5)
         pm25 = max(0.8, base_pm25 + random.gauss(0, 0.2))
         pm10 = max(1.5, base_pm10 + random.gauss(0, 0.35))
         no2 = max(1.0, base_no2 + random.gauss(0, 0.5))
+        ozone = max(2.0, base_ozone + random.gauss(0, 0.8))
         if is_injected:
-            aqi = random.uniform(92.0, 138.0)
-            pm25 = random.uniform(38.0, 68.0)
-            pm10 = random.uniform(68.0, 118.0)
+            pm25 = random.uniform(62.0, 110.0)
+            pm10 = random.uniform(165.0, 275.0)
+            no2 = random.uniform(220.0, 720.0)
+            ozone = random.uniform(155.0, 210.0)
+            aqi = compute_us_aqi(pm2_5=pm25, pm10=pm10, no2=no2, ozone=ozone)
+        else:
+            calc_aqi = compute_us_aqi(pm2_5=pm25, pm10=pm10, no2=no2, ozone=ozone)
+            aqi = max(base_aqi + random.gauss(0, 0.5), calc_aqi)
 
-        metric_name = "european_aqi"
+        metric_name = "us_aqi"
         value = round(max(4.0, aqi), 1)
         unit = "AQI"
         secondary = {
             "pm2_5": round(pm25, 2),
             "pm10": round(pm10, 2),
             "no2": round(no2, 2),
+            "ozone": round(ozone, 2),
         }
 
-    else:  # energy (Greater London ~14% share of GB national live demand from Elexon BMRS)
+    else:  # energy (Greater London ~13.5% share of GB national live demand from Elexon BMRS, DESNZ sectoral model)
         national_mw = float(base["value"])
         london_metro_mw = national_mw * LONDON_ENERGY_SHARE
-        district_mw = london_metro_mw * float(district["energy_weight"])
+        if energy_load_cache and did in energy_load_cache:
+            district_mw = float(energy_load_cache[did])
+        else:
+            district_mw = max(MIN_DISTRICT_LOAD_MW, london_metro_mw * float(district["energy_weight"]))
         load = district_mw + random.gauss(0, district_mw * 0.008)
         ren_pct = max(2.0, min(98.0, float(base["secondary"].get("renewable_share_pct", 30.0)) + random.gauss(0, 0.3)))
         low_carbon_pct = max(
@@ -331,11 +363,12 @@ def build_event(
             load = district_mw * random.uniform(1.38, 1.58)
 
         metric_name = "district_load_mw"
-        value = round(max(50.0, load), 2)
+        value = round(max(MIN_DISTRICT_LOAD_MW, load), 2)
         unit = "MW"
         secondary = {
             "national_load_mw": round(national_mw, 1),
             "london_total_mw": round(london_metro_mw, 1),
+            "expected_load_mw": round(district_mw, 2),
             "renewable_share_pct": round(ren_pct, 1),
             "low_carbon_pct": round(low_carbon_pct, 1),
             "carbon_intensity_gco2": round(carbon_gco2, 1),
@@ -379,9 +412,14 @@ def main() -> None:
 
     conn_thread = threading.Thread(target=connectivity_loop, args=(r,), daemon=True)
     conn_thread.start()
+    # Wait briefly for the initial connectivity check so offline startups never emit fake fallback events
+    initial_probe_done.wait(timeout=6.0)
 
     poller_thread = threading.Thread(target=poller_loop, args=(r, districts), daemon=True)
     poller_thread.start()
+    if internet_online.is_set():
+        first_poll_done.wait(timeout=15.0)
+    _touch_health()
 
     delivery_errors = 0
     last_err_log = 0.0
@@ -437,6 +475,7 @@ def main() -> None:
     try:
         while not stop_event.is_set():
             tick_start = time.monotonic()
+            _touch_health()
 
             if tick_start - last_control_check >= 0.5:
                 last_control_check = tick_start
@@ -508,8 +547,27 @@ def main() -> None:
                 d["district_id"]: _district_tfl_multiplier(d, corridor_statuses)
                 for d in districts
             }
+            lon_hour, lon_weekday = london_local_hour_weekday()
+            weather_base = baselines_snapshot.get("weather") or {}
+            temp_by_district = {
+                did_k: float(v["value"])
+                for did_k, v in (weather_base.get("district_values") or {}).items()
+                if isinstance(v, dict) and v.get("value") is not None
+            }
+            default_temp_c = float(weather_base.get("value", 11.0))
+            london_metro_mw = float(baselines_snapshot["energy"]["value"]) * LONDON_ENERGY_SHARE
+            energy_load_cache = compute_district_loads_mw(
+                london_total_mw=london_metro_mw,
+                districts=districts,
+                hour=lon_hour,
+                weekday=lon_weekday,
+                temp_by_district=temp_by_district,
+                default_temp_c=default_temp_c,
+            )
 
             sent_this_tick = 0
+            sensor_stride = num_domains * num_districts
+            tick_deadline = tick_start + 0.45
             for i in range(events_this_tick):
                 if stop_event.is_set():
                     break
@@ -527,13 +585,15 @@ def main() -> None:
                     now_iso=now_iso,
                     diurnal=diurnal,
                     tfl_cache=tfl_cache,
+                    energy_load_cache=energy_load_cache,
+                    sensor_stride=sensor_stride,
                 )
                 payload = _dumps_bytes(evt)
                 topic = TOPICS[domain]
                 key_bytes = district["_key_bytes"]
 
                 enqueued = False
-                for retry in range(8):
+                for retry in range(4):
                     try:
                         producer.produce(
                             topic=topic,
@@ -545,14 +605,22 @@ def main() -> None:
                         break
                     except BufferError:
                         backpressure_hits += 1
-                        producer.poll(0.05)
-                        if retry >= 4:
-                            time.sleep(0.02)
+                        producer.poll(0.02)
+                        if time.monotonic() >= tick_deadline:
+                            break
+                        if retry >= 2:
+                            time.sleep(0.01)
 
                 if enqueued:
                     sent_this_tick += 1
                 else:
                     dropped_events += 1
+                    # Bound total backpressure stall per tick so control polling & health heartbeats never freeze
+                    if time.monotonic() >= tick_deadline:
+                        remaining_in_tick = (events_this_tick - 1) - i
+                        if remaining_in_tick > 0:
+                            dropped_events += remaining_in_tick
+                        break
 
                 # Periodically drain delivery callbacks during large bursts to keep buffer lean
                 if (i & 511) == 511:

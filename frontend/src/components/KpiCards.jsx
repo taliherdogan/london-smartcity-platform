@@ -23,11 +23,11 @@ function getWeatherStatus(temp) {
 
 function getAqiStatus(aqi) {
   if (aqi == null) return { label: 'Bekleniyor', badge: 'bg-slate-100 text-slate-500', bar: 'bg-slate-300', pct: 0 }
-  if (aqi <= 20) return { label: 'İyi', badge: 'bg-emerald-100 text-emerald-700 ring-1 ring-emerald-200', bar: 'bg-gradient-to-r from-emerald-600 to-emerald-400', pct: 20 }
-  if (aqi <= 40) return { label: 'Makul', badge: 'bg-emerald-100 text-emerald-700 ring-1 ring-emerald-200', bar: 'bg-gradient-to-r from-emerald-500 to-teal-400', pct: 40 }
-  if (aqi <= 60) return { label: 'Orta', badge: 'bg-amber-100 text-amber-800 ring-1 ring-amber-200', bar: 'bg-gradient-to-r from-amber-500 to-yellow-400', pct: 64 }
-  if (aqi <= 80) return { label: 'Kötü', badge: 'bg-orange-100 text-orange-800 ring-1 ring-orange-200', bar: 'bg-gradient-to-r from-orange-500 to-amber-400', pct: 84 }
-  return { label: 'Çok Kötü', badge: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200', bar: 'bg-gradient-to-r from-rose-600 to-rose-400', pct: 100 }
+  if (aqi <= 50) return { label: 'İyi', badge: 'bg-emerald-100 text-emerald-700 ring-1 ring-emerald-200', bar: 'bg-gradient-to-r from-emerald-600 to-emerald-400', pct: Math.max(12, Math.round((aqi / 200) * 100)) }
+  if (aqi <= 100) return { label: 'Orta', badge: 'bg-amber-100 text-amber-800 ring-1 ring-amber-200', bar: 'bg-gradient-to-r from-amber-500 to-yellow-400', pct: Math.round((aqi / 200) * 100) }
+  if (aqi <= 150) return { label: 'Hassas', badge: 'bg-orange-100 text-orange-800 ring-1 ring-orange-200', bar: 'bg-gradient-to-r from-orange-500 to-amber-400', pct: Math.round((aqi / 200) * 100) }
+  if (aqi <= 200) return { label: 'Sağlıksız', badge: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200', bar: 'bg-gradient-to-r from-rose-600 to-rose-400', pct: 92 }
+  return { label: 'Çok Sağlıksız', badge: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200', bar: 'bg-gradient-to-r from-rose-700 to-rose-500', pct: 100 }
 }
 
 function getEnergyStatus(mw) {
@@ -114,14 +114,24 @@ const CARD_META = [
       if (!sec) return [{ text: 'Londra hava ölçümü', tone: 'bg-slate-100 text-slate-600' }]
       return [
         {
-          text: `İnce Toz: ${sec.pm2_5 != null ? Number(sec.pm2_5).toFixed(1) : '—'}`,
+          text: `PM2.5: ${sec.pm2_5 != null ? Number(sec.pm2_5).toFixed(1) : '—'}`,
           title: 'PM2.5 (µg/m³) — Havadaki ince partikül yoğunluğu',
           tone: 'bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-100',
         },
         {
-          text: `Toz Oranı: ${sec.pm10 != null ? Number(sec.pm10).toFixed(1) : '—'}`,
-          title: 'PM10 (µg/m³) — Havadaki genel toz yoğunluğu',
+          text: `PM10: ${sec.pm10 != null ? Number(sec.pm10).toFixed(1) : '—'}`,
+          title: 'PM10 (µg/m³) — Havadaki genel toz ve partikül yoğunluğu',
           tone: 'bg-slate-100/90 text-slate-700 ring-1 ring-slate-200/60',
+        },
+        {
+          text: `NO₂: ${sec.no2 != null ? Number(sec.no2).toFixed(1) : '—'}`,
+          title: 'NO₂ (µg/m³) — Azot Dioksit yoğunluğu',
+          tone: 'bg-teal-50/90 text-teal-800 ring-1 ring-teal-100',
+        },
+        {
+          text: `O₃: ${sec.ozone != null ? Number(sec.ozone).toFixed(1) : '—'}`,
+          title: 'O₃ (µg/m³) — Yer seviyesi Ozon yoğunluğu',
+          tone: 'bg-cyan-50/90 text-cyan-800 ring-1 ring-cyan-100',
         },
       ]
     },
@@ -157,6 +167,18 @@ const CARD_META = [
   },
 ]
 
+function getDisruptedRoads(src) {
+  const statuses = src?.corridor_statuses
+  if (!statuses || typeof statuses !== 'object') return []
+  return Object.entries(statuses)
+    .filter(([, info]) => Number(info?.rank ?? 0) >= 2)
+    .sort((a, b) => Number(b[1]?.rank ?? 0) - Number(a[1]?.rank ?? 0))
+    .map(([name, info]) => ({
+      name,
+      description: info?.description || info?.severity || 'Gecikme',
+    }))
+}
+
 function KpiCards({ domains = {}, sources = {}, isOffline = false }) {
   return (
     <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -169,10 +191,11 @@ function KpiCards({ domains = {}, sources = {}, isOffline = false }) {
         const status = card.getStatus(val)
         const chips = card.getChips(data)
         const infoNote = DOMAIN_INFO_NOTES[card.key]
+        const disruptedRoads = card.key === 'traffic' ? getDisruptedRoads(src) : []
 
         const isWarning =
-          (card.key === 'air_quality' && val > 60) ||
-          (card.key === 'traffic' && val !== undefined && val < 14)
+          (card.key === 'air_quality' && val != null && val > 100) ||
+          (card.key === 'traffic' && val != null && val < 14)
 
         return (
           <div
@@ -273,6 +296,30 @@ function KpiCards({ domains = {}, sources = {}, isOffline = false }) {
                 )
               })}
             </div>
+
+            {/* Active Disrupted Road Names (Traffic Card) */}
+            {disruptedRoads.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-amber-100/80 pt-2">
+                {disruptedRoads.slice(0, 4).map((road) => (
+                  <span
+                    key={road.name}
+                    title={`${road.name}: ${road.description}`}
+                    className="inline-flex items-center gap-1 rounded-md bg-amber-50/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 ring-1 ring-amber-200/70"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                    <span className="truncate max-w-[140px]">{road.name}</span>
+                  </span>
+                ))}
+                {disruptedRoads.length > 4 && (
+                  <span
+                    title={disruptedRoads.map((r) => `${r.name} (${r.description})`).join(', ')}
+                    className="inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600"
+                  >
+                    +{disruptedRoads.length - 4}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )
       })}

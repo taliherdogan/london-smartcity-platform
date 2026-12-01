@@ -80,11 +80,25 @@ class MSSQLSink:
         self._conn: Any = None
         self._schema_ready = False
         self._batches_written = 0
+        self._consecutive_failures = 0
+        self._backoff_until = 0.0
 
     def is_available(self) -> bool:
         return self.enabled and pymssql is not None
 
-    def _connect(self, database: str | None = None, timeout: int = 10, autocommit: bool = False) -> Any:
+    def _in_backoff(self) -> bool:
+        return self._backoff_until > 0.0 and time.monotonic() < self._backoff_until
+
+    def _record_failure(self) -> None:
+        self._consecutive_failures += 1
+        delay = min(60.0, 5.0 * (2 ** min(self._consecutive_failures - 1, 4)))
+        self._backoff_until = time.monotonic() + delay
+
+    def _record_success(self) -> None:
+        self._consecutive_failures = 0
+        self._backoff_until = 0.0
+
+    def _connect(self, database: str | None = None, timeout: int = 5, autocommit: bool = False) -> Any:
         if pymssql is None:
             raise RuntimeError("pymssql is not installed")
         return pymssql.connect(
@@ -102,8 +116,9 @@ class MSSQLSink:
     def _get_conn(self) -> Any:
         if self._conn is None:
             if not self._schema_ready:
-                self.ensure_schema(retries=1, delay_sec=1.0)
-            self._conn = self._connect(self.database, timeout=10, autocommit=False)
+                if not self.ensure_schema(retries=1, delay_sec=0.5):
+                    raise RuntimeError("MSSQL schema not ready")
+            self._conn = self._connect(self.database, timeout=5, autocommit=False)
         return self._conn
 
     def close(self) -> None:
@@ -206,15 +221,15 @@ class MSSQLSink:
 
                 cur.execute(
                     """
-                    SELECT TOP 40
+                    SELECT TOP 30
                         uyari_id, kayit_zamani_utc, bolge_id, bolge_adi, alan,
                         metrik_etiketi, birim, seviye, tespit_yontemi, z_skoru,
                         olculen_deger, referans_deger, esik_etiketi, aciklama, test_enjekte,
                         durum, baslangic_zamani_utc, bitis_zamani_utc, sure_sn,
                         pik_deger, tekrar_sayisi, gruplu, etkilenen_bolge_sayisi,
-                        iliskili_alanlar_json, etkilenen_bolgeler_json
+                        iliskili_alanlar_json, etkilenen_bolgeler_json, korelasyon_kurali
                     FROM dbo.anomali_uyarilari
-                    ORDER BY kayit_zamani_utc DESC, id DESC
+                    ORDER BY COALESCE(bitis_zamani_utc, kayit_zamani_utc) DESC, kayit_zamani_utc DESC, id DESC
                     """
                 )
                 alerts_out: list[dict[str, Any]] = []
@@ -285,7 +300,9 @@ class MSSQLSink:
                             "peak_value": peak_val,
                             "baseline_value": ref_val,
                             "baseline_label": (
-                                "Son 1 Dakika Ortalaması" if method == "Z-Score Sapması" else "Normal Değer"
+                                "Londra Medyanı"
+                                if "Mekansal" in method and "EWMA" not in method
+                                else "Adaptif Normal (EWMA)"
                             ),
                             "direction": "low" if is_low else "high",
                             "threshold_label": al.get("esik_etiketi") or "",
@@ -296,13 +313,23 @@ class MSSQLSink:
                             "affected_count": int(al.get("etkilenen_bolge_sayisi") or 1),
                             "related_domains": related_domains,
                             "affected_districts": affected_districts,
+                            "correlation_rule": al.get("korelasyon_kurali") or None,
                         }
                     )
                 result["recent_alerts"] = alerts_out
 
                 cur.execute(
                     """
-                    SELECT TOP 60
+                    WITH recent_batches AS (
+                        SELECT TOP 60
+                            kayit_zamani_utc,
+                            batch_no,
+                            islenen_hiz_olay_sn,
+                            p50_gecikme_ms
+                        FROM dbo.batch_telemetri
+                        ORDER BY kayit_zamani_utc DESC, id DESC
+                    )
+                    SELECT
                         t.kayit_zamani_utc,
                         t.islenen_hiz_olay_sn,
                         t.p50_gecikme_ms,
@@ -310,7 +337,7 @@ class MSSQLSink:
                         MAX(CASE WHEN s.alan = N'weather' THEN s.ortalama_deger END) AS weather,
                         MAX(CASE WHEN s.alan = N'air_quality' THEN s.ortalama_deger END) AS air_quality,
                         MAX(CASE WHEN s.alan = N'energy' THEN s.ortalama_deger END) AS energy
-                    FROM dbo.batch_telemetri t
+                    FROM recent_batches t
                     LEFT JOIN dbo.alan_ozetleri s
                         ON s.kayit_zamani_utc = t.kayit_zamani_utc AND s.batch_no = t.batch_no
                     GROUP BY t.kayit_zamani_utc, t.batch_no, t.islenen_hiz_olay_sn, t.p50_gecikme_ms
@@ -445,6 +472,7 @@ class MSSQLSink:
                     int(al.get("affected_count") or 1),
                     rel_json,
                     aff_json,
+                    str(al["correlation_rule"]) if al.get("correlation_rule") else None,
                 )
             )
 
@@ -472,7 +500,12 @@ class MSSQLSink:
         cum_events = int(perf_snapshot.get("cumulative_events") or 0)
         cum_alerts = int(perf_snapshot.get("cumulative_alerts") or 0)
 
-        for attempt in range(2):
+        if self._in_backoff():
+            return False
+
+        had_cached_conn = self._conn is not None
+        max_attempts = 2 if had_cached_conn else 1
+        for attempt in range(max_attempts):
             try:
                 conn = self._get_conn()
                 with conn.cursor() as cur:
@@ -506,10 +539,13 @@ class MSSQLSink:
                             SET kayit_zamani_utc = %s,
                                 londra_zamani = %s,
                                 bolge_adi = %s,
+                                metrik_etiketi = %s,
+                                birim = %s,
                                 seviye = %s,
                                 tespit_yontemi = %s,
                                 z_skoru = %s,
                                 olculen_deger = %s,
+                                referans_deger = %s,
                                 esik_etiketi = %s,
                                 aciklama = %s,
                                 test_enjekte = %s,
@@ -521,7 +557,8 @@ class MSSQLSink:
                                 gruplu = %s,
                                 etkilenen_bolge_sayisi = %s,
                                 iliskili_alanlar_json = %s,
-                                etkilenen_bolgeler_json = %s
+                                etkilenen_bolgeler_json = %s,
+                                korelasyon_kurali = %s
                             WHERE uyari_id = %s
                             ELSE
                             INSERT INTO dbo.anomali_uyarilari (
@@ -530,10 +567,10 @@ class MSSQLSink:
                                 olculen_deger, referans_deger, esik_etiketi, aciklama, test_enjekte,
                                 durum, baslangic_zamani_utc, bitis_zamani_utc, sure_sn, pik_deger,
                                 tekrar_sayisi, gruplu, etkilenen_bolge_sayisi,
-                                iliskili_alanlar_json, etkilenen_bolgeler_json
+                                iliskili_alanlar_json, etkilenen_bolgeler_json, korelasyon_kurali
                             ) VALUES (
                                 %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                             )
                             """,
                             (
@@ -541,10 +578,13 @@ class MSSQLSink:
                                 al_row[1],  # kayit_zamani_utc
                                 al_row[2],  # londra_zamani
                                 al_row[4],  # bolge_adi
+                                al_row[6],  # metrik_etiketi
+                                al_row[7],  # birim
                                 al_row[8],  # seviye
                                 al_row[9],  # tespit_yontemi
                                 al_row[10],  # z_skoru
                                 al_row[11],  # olculen_deger
+                                al_row[12],  # referans_deger
                                 al_row[13],  # esik_etiketi
                                 al_row[14],  # aciklama
                                 al_row[15],  # test_enjekte
@@ -557,8 +597,9 @@ class MSSQLSink:
                                 al_row[23],  # etkilenen_bolge_sayisi
                                 al_row[24],  # iliskili_alanlar_json
                                 al_row[25],  # etkilenen_bolgeler_json
+                                al_row[26],  # korelasyon_kurali
                                 al_row[0],  # WHERE uyari_id
-                                *al_row,    # INSERT 26 cols
+                                *al_row,    # INSERT 27 cols
                             ),
                         )
 
@@ -601,15 +642,27 @@ class MSSQLSink:
                         ),
                     )
 
-                    self._batches_written += 1
-                    if self.retention_days > 0 and self._batches_written % 1000 == 0:
-                        cutoff = rec_utc - timedelta(days=self.retention_days)
-                        cur.execute("DELETE FROM dbo.bolge_olcumleri WHERE kayit_zamani_utc < %s", (cutoff,))
-                        cur.execute("DELETE FROM dbo.alan_ozetleri WHERE kayit_zamani_utc < %s", (cutoff,))
-                        cur.execute("DELETE FROM dbo.batch_telemetri WHERE kayit_zamani_utc < %s", (cutoff,))
-                        cur.execute("DELETE FROM dbo.anomali_uyarilari WHERE kayit_zamani_utc < %s", (cutoff,))
-
                 conn.commit()
+                self._record_success()
+                self._batches_written += 1
+
+                # Run bounded, best-effort retention outside the batch commit so cleanup never rolls back live data
+                if self.retention_days > 0 and self._batches_written % 1000 == 0:
+                    try:
+                        cutoff = rec_utc - timedelta(days=self.retention_days)
+                        with conn.cursor() as ret_cur:
+                            ret_cur.execute("DELETE TOP (5000) FROM dbo.bolge_olcumleri WHERE kayit_zamani_utc < %s", (cutoff,))
+                            ret_cur.execute("DELETE TOP (5000) FROM dbo.alan_ozetleri WHERE kayit_zamani_utc < %s", (cutoff,))
+                            ret_cur.execute("DELETE TOP (5000) FROM dbo.batch_telemetri WHERE kayit_zamani_utc < %s", (cutoff,))
+                            ret_cur.execute("DELETE TOP (5000) FROM dbo.anomali_uyarilari WHERE kayit_zamani_utc < %s", (cutoff,))
+                        conn.commit()
+                    except Exception as ret_exc:
+                        logger.warning("Non-fatal MSSQL retention cleanup warning: %s", ret_exc)
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+
                 return True
             except Exception as exc:
                 logger.warning("MSSQL write attempt %d failed on batch #%d: %s", attempt + 1, batch_id, exc)
@@ -619,6 +672,7 @@ class MSSQLSink:
                 except Exception:
                     pass
                 self.close()
+        self._record_failure()
         return False
 
 
@@ -838,7 +892,8 @@ _TABLE_DDL_STATEMENTS: list[str] = [
         gruplu BIT NOT NULL DEFAULT 0,
         etkilenen_bolge_sayisi INT NOT NULL DEFAULT 1,
         iliskili_alanlar_json NVARCHAR(256) NULL,
-        etkilenen_bolgeler_json NVARCHAR(MAX) NULL
+        etkilenen_bolgeler_json NVARCHAR(MAX) NULL,
+        korelasyon_kurali NVARCHAR(64) NULL
     );
     """,
     """
@@ -903,6 +958,26 @@ _INDEX_DDL_STATEMENTS: list[str] = [
     CREATE INDEX IX_batch_telemetri_kayit_zamani
         ON dbo.batch_telemetri (kayit_zamani_utc DESC);
     """,
+    """
+    IF NOT EXISTS (
+        SELECT 1 FROM sys.indexes
+        WHERE name = N'IX_alan_ozetleri_kayit_zamani'
+          AND object_id = OBJECT_ID(N'dbo.alan_ozetleri')
+    )
+    CREATE INDEX IX_alan_ozetleri_kayit_zamani
+        ON dbo.alan_ozetleri (kayit_zamani_utc DESC, batch_no)
+        INCLUDE (alan, ortalama_deger);
+    """,
+    """
+    IF NOT EXISTS (
+        SELECT 1 FROM sys.indexes
+        WHERE name = N'IX_bolge_olcumleri_kayit_zamani'
+          AND object_id = OBJECT_ID(N'dbo.bolge_olcumleri')
+    )
+    CREATE INDEX IX_bolge_olcumleri_kayit_zamani
+        ON dbo.bolge_olcumleri (kayit_zamani_utc DESC, bolge_id, alan)
+        INCLUDE (ortalama_deger, durum);
+    """,
 ]
 
 _COLUMN_ADDITIONS: list[tuple[str, str, str]] = [
@@ -916,6 +991,7 @@ _COLUMN_ADDITIONS: list[tuple[str, str, str]] = [
     ("anomali_uyarilari", "etkilenen_bolge_sayisi", "INT NOT NULL DEFAULT 1"),
     ("anomali_uyarilari", "iliskili_alanlar_json", "NVARCHAR(256) NULL"),
     ("anomali_uyarilari", "etkilenen_bolgeler_json", "NVARCHAR(MAX) NULL"),
+    ("anomali_uyarilari", "korelasyon_kurali", "NVARCHAR(64) NULL"),
 ]
 
 

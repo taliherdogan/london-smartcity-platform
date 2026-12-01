@@ -209,7 +209,7 @@ def test_mssql_sink_save_batch_and_restore_state(monkeypatch: pytest.MonkeyPatch
     assert restored["recent_alerts"][0]["alert_id"] == "abc123"
     assert restored["recent_alerts"][0]["value"] == 20.1
     assert restored["recent_alerts"][0]["direction"] == "low"
-    assert restored["recent_alerts"][0]["baseline_label"] == "Normal Değer"
+    assert restored["recent_alerts"][0]["baseline_label"] == "Adaptif Normal (EWMA)"
     assert len(restored["timeseries"]) == 1
     assert restored["timeseries"][0]["traffic"] == 24.5
     assert restored["timeseries"][0]["throughput_eps"] == 98.5
@@ -295,6 +295,7 @@ def test_mssql_schema_uses_turkish_columns_and_idempotent_migrations(
 
     snaps = mssql_reader.query_saved_snapshots(domain="traffic", district_id="all", limit=5)
     assert len(snaps) == 1 and snaps[0]["avg_value"] == 24.5
+    assert snaps[0]["recorded_at"].endswith("+00:00")
     snap_sql = snap_conn.cursor_obj.executed[0][0]
     assert "alan = %s" in snap_sql
     assert "ortalama_deger AS avg_value" in snap_sql

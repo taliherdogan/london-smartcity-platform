@@ -116,10 +116,11 @@ def test_query_historical_data_merges_lake_and_official_apis(tmp_path: Path) -> 
         "https://air-quality-api.open-meteo.com/v1/air-quality": {
             "hourly": {
                 "time": hours,
-                "european_aqi": [26.0] * 24,
+                "us_aqi": [38.0] * 24,
                 "pm2_5": [6.5] * 24,
                 "pm10": [12.0] * 24,
                 "nitrogen_dioxide": [18.0] * 24,
+                "ozone": [65.0] * 24,
             }
         },
         "https://data.elexon.co.uk/bmrs/api/v1/demand/outturn": {
@@ -193,7 +194,9 @@ def test_query_historical_data_merges_lake_and_official_apis(tmp_path: Path) -> 
     assert res["summary"]["traffic"]["source_type"] == "hybrid"
     assert res["summary"]["traffic"]["lake_hours"] == 1
     assert res["summary"]["weather"]["source_type"] == "api"
-    assert res["summary"]["air_quality"]["avg"] == 26.0
+    assert res["summary"]["air_quality"]["avg"] == 38.0
+    assert res["summary"]["air_quality"]["secondary"]["avg_no2"] == 18.0
+    assert res["summary"]["air_quality"]["secondary"]["avg_ozone"] == 65.0
     assert res["summary"]["energy"]["source_type"] == "api"
     assert res["summary"]["energy"]["secondary"]["avg_renewable_share_pct"] == 44.0
     assert res["summary"]["weather"]["delta_vs_live"] is not None

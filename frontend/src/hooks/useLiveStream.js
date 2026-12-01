@@ -189,8 +189,8 @@ export function useLiveStream(activeTab = 'live') {
       }
       ws.onmessage = (evt) => {
         if (isOfflineRef.current) return
-        // Skip heartbeats cheaply without full JSON parse
-        if (typeof evt.data === 'string' && evt.data.startsWith('{"type":"heartbeat"')) return
+        // Skip heartbeats cheaply without full JSON parse (tolerates optional JSON whitespace)
+        if (typeof evt.data === 'string' && /^\{\s*"type"\s*:\s*"heartbeat"/.test(evt.data)) return
         // Store raw string; only parse the latest frame when actually committing
         pendingRawFrameRef.current = evt.data
         scheduleFlush()

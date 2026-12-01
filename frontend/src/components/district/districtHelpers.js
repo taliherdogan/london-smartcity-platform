@@ -103,42 +103,42 @@ export function getAqiLevel(aqi) {
   if (aqi == null) {
     return { label: '—', badge: 'bg-slate-100 text-slate-500', bar: 'bg-slate-300', pct: 0 }
   }
-  if (aqi <= 20) {
+  if (aqi <= 50) {
     return {
       label: 'İyi',
       badge: 'bg-emerald-100 text-emerald-700 ring-1 ring-emerald-200/80',
       bar: 'bg-gradient-to-r from-emerald-600 to-emerald-400',
-      pct: 20,
+      pct: Math.max(12, Math.round((aqi / 200) * 100)),
     }
   }
-  if (aqi <= 40) {
-    return {
-      label: 'Makul',
-      badge: 'bg-emerald-100 text-emerald-700 ring-1 ring-emerald-200/80',
-      bar: 'bg-gradient-to-r from-emerald-500 to-teal-400',
-      pct: 40,
-    }
-  }
-  if (aqi <= 60) {
+  if (aqi <= 100) {
     return {
       label: 'Orta',
       badge: 'bg-amber-100 text-amber-800 ring-1 ring-amber-200/80',
       bar: 'bg-gradient-to-r from-amber-500 to-yellow-400',
-      pct: 64,
+      pct: Math.round((aqi / 200) * 100),
     }
   }
-  if (aqi <= 80) {
+  if (aqi <= 150) {
     return {
-      label: 'Kötü',
+      label: 'Hassas',
       badge: 'bg-orange-100 text-orange-800 ring-1 ring-orange-200/80',
       bar: 'bg-gradient-to-r from-orange-500 to-amber-400',
-      pct: 84,
+      pct: Math.round((aqi / 200) * 100),
+    }
+  }
+  if (aqi <= 200) {
+    return {
+      label: 'Sağlıksız',
+      badge: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200/80',
+      bar: 'bg-gradient-to-r from-rose-600 to-rose-400',
+      pct: 92,
     }
   }
   return {
-    label: 'Çok Kötü',
+    label: 'Çok Sağlıksız',
     badge: 'bg-rose-100 text-rose-700 ring-1 ring-rose-200/80',
-    bar: 'bg-gradient-to-r from-rose-600 to-rose-400',
+    bar: 'bg-gradient-to-r from-rose-700 to-rose-500',
     pct: 100,
   }
 }
@@ -206,33 +206,49 @@ export function getTempLevel(temp) {
 }
 
 export function getTrafficBarStyle(speed) {
-  if (speed < 14) return { gradId: 'gradTrafficCritical', badge: 'bg-rose-100 text-rose-700', label: 'Çok Yoğun' }
-  if (speed < 22) return { gradId: 'gradTrafficHeavy', badge: 'bg-amber-100 text-amber-800', label: 'Yoğun' }
-  if (speed < 32) return { gradId: 'gradTrafficModerate', badge: 'bg-blue-100 text-blue-700', label: 'Orta Akış' }
+  if (speed == null || !Number.isFinite(Number(speed))) {
+    return { gradId: 'gradTrafficModerate', badge: 'bg-slate-100 text-slate-500', label: 'Veri Yok' }
+  }
+  const s = Number(speed)
+  if (s < 14) return { gradId: 'gradTrafficCritical', badge: 'bg-rose-100 text-rose-700', label: 'Çok Yoğun' }
+  if (s < 22) return { gradId: 'gradTrafficHeavy', badge: 'bg-amber-100 text-amber-800', label: 'Yoğun' }
+  if (s < 32) return { gradId: 'gradTrafficModerate', badge: 'bg-blue-100 text-blue-700', label: 'Orta Akış' }
   return { gradId: 'gradTrafficSmooth', badge: 'bg-emerald-100 text-emerald-700', label: 'Akıcı' }
 }
 
 export function getEnergyBarStyle(energy, avgEnergy) {
-  if (!avgEnergy || energy >= avgEnergy * 1.12) {
+  if (energy == null || !Number.isFinite(Number(energy))) {
+    return { gradId: 'gradEnergyLow', badge: 'bg-slate-100 text-slate-500', label: 'Veri Yok' }
+  }
+  const e = Number(energy)
+  if (!avgEnergy || e >= avgEnergy * 1.12) {
     return { gradId: 'gradEnergyPeak', badge: 'bg-orange-100 text-orange-800', label: 'Yüksek Yük' }
   }
-  if (energy >= avgEnergy * 0.9) {
+  if (e >= avgEnergy * 0.9) {
     return { gradId: 'gradEnergyMid', badge: 'bg-amber-100 text-amber-800', label: 'Orta Yük' }
   }
   return { gradId: 'gradEnergyLow', badge: 'bg-yellow-100 text-yellow-800', label: 'Dengeli Yük' }
 }
 
 export function getAqiBarStyle(aqi) {
-  if (aqi <= 20) return { gradId: 'gradAqiVeryGood', badge: 'bg-emerald-100 text-emerald-700', label: 'İyi' }
-  if (aqi <= 40) return { gradId: 'gradAqiGood', badge: 'bg-emerald-50 text-emerald-700', label: 'Makul' }
-  if (aqi <= 60) return { gradId: 'gradAqiModerate', badge: 'bg-amber-100 text-amber-800', label: 'Orta' }
-  if (aqi <= 80) return { gradId: 'gradAqiSensitive', badge: 'bg-orange-100 text-orange-800', label: 'Kötü' }
-  return { gradId: 'gradAqiBad', badge: 'bg-rose-100 text-rose-700', label: 'Çok Kötü' }
+  if (aqi == null || !Number.isFinite(Number(aqi))) {
+    return { gradId: 'gradAqiVeryGood', badge: 'bg-slate-100 text-slate-500', label: 'Veri Yok' }
+  }
+  const a = Number(aqi)
+  if (a <= 50) return { gradId: 'gradAqiVeryGood', badge: 'bg-emerald-100 text-emerald-700', label: 'İyi' }
+  if (a <= 100) return { gradId: 'gradAqiModerate', badge: 'bg-amber-100 text-amber-800', label: 'Orta' }
+  if (a <= 150) return { gradId: 'gradAqiSensitive', badge: 'bg-orange-100 text-orange-800', label: 'Hassas' }
+  if (a <= 200) return { gradId: 'gradAqiBad', badge: 'bg-rose-100 text-rose-700', label: 'Sağlıksız' }
+  return { gradId: 'gradAqiBad', badge: 'bg-rose-100 text-rose-700', label: 'Çok Sağlıksız' }
 }
 
 export function getTempBarStyle(temp) {
-  if (temp <= 4) return { gradId: 'gradTempCold', badge: 'bg-blue-100 text-blue-700', label: 'Soğuk' }
-  if (temp <= 13) return { gradId: 'gradTempCool', badge: 'bg-cyan-100 text-cyan-800', label: 'Serin' }
-  if (temp <= 23) return { gradId: 'gradTempMild', badge: 'bg-emerald-100 text-emerald-700', label: 'Ilık' }
+  if (temp == null || !Number.isFinite(Number(temp))) {
+    return { gradId: 'gradTempCool', badge: 'bg-slate-100 text-slate-500', label: 'Veri Yok' }
+  }
+  const t = Number(temp)
+  if (t <= 4) return { gradId: 'gradTempCold', badge: 'bg-blue-100 text-blue-700', label: 'Soğuk' }
+  if (t <= 13) return { gradId: 'gradTempCool', badge: 'bg-cyan-100 text-cyan-800', label: 'Serin' }
+  if (t <= 23) return { gradId: 'gradTempMild', badge: 'bg-emerald-100 text-emerald-700', label: 'Ilık' }
   return { gradId: 'gradTempWarm', badge: 'bg-orange-100 text-orange-800', label: 'Sıcak' }
 }

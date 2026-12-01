@@ -18,12 +18,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from energy_model import LONDON_ENERGY_SHARE
+
 logger = logging.getLogger("api_poller")
 
 LONDON_LAT = 51.5074
 LONDON_LON = -0.1278
 LONDON_TZ = ZoneInfo("Europe/London")
-LONDON_ENERGY_SHARE = 0.14  # Greater London ~14% of GB national demand (GLA / UKPN)
 
 TFL_ROAD_URL = "https://api.tfl.gov.uk/Road"
 ELEXON_DEMAND_URL = "https://data.elexon.co.uk/bmrs/api/v1/demand/outturn/summary?format=json"
@@ -38,6 +39,8 @@ SEVERITY_RANK = {
     "serious": 3,
     "severe": 4,
     "closure": 5,
+    "closures": 5,
+    "closed": 5,
 }
 
 SEVERITY_SPEED_MULTIPLIER = {
@@ -61,6 +64,54 @@ def _safe_float(val: Any, default: float) -> float:
         return float(val)
     except (TypeError, ValueError):
         return default
+
+
+# US EPA AQI (2024 standard) breakpoints in µg/m³ -> AQI score (0-500)
+# NO2 (1h: 1 ppb = 1.88 µg/m³), O3 (8h: 1 ppb = 1.96 µg/m³)
+US_AQI_BREAKPOINTS: dict[str, tuple[tuple[float, float], ...]] = {
+    "pm2_5": ((0.0, 0.0), (9.0, 50.0), (35.4, 100.0), (55.4, 150.0), (125.4, 200.0), (225.4, 300.0), (500.4, 500.0)),
+    "pm10": ((0.0, 0.0), (54.0, 50.0), (154.0, 100.0), (254.0, 150.0), (354.0, 200.0), (424.0, 300.0), (604.0, 500.0)),
+    "no2": ((0.0, 0.0), (100.0, 50.0), (188.0, 100.0), (677.0, 150.0), (1220.0, 200.0), (2348.0, 300.0), (3852.0, 500.0)),
+    "ozone": ((0.0, 0.0), (106.0, 50.0), (137.0, 100.0), (167.0, 150.0), (206.0, 200.0), (392.0, 300.0), (792.0, 500.0)),
+}
+
+
+def _pollutant_sub_aqi(pollutant: str, concentration: float | None) -> float | None:
+    if concentration is None:
+        return None
+    val = max(0.0, float(concentration))
+    pts = US_AQI_BREAKPOINTS[pollutant]
+    for i in range(len(pts) - 1):
+        c_lo, a_lo = pts[i]
+        c_hi, a_hi = pts[i + 1]
+        if val <= c_hi:
+            if c_hi == c_lo:
+                return a_hi
+            return a_lo + ((val - c_lo) / (c_hi - c_lo)) * (a_hi - a_lo)
+    return pts[-1][1]
+
+
+def compute_us_aqi(
+    pm2_5: float | None = None,
+    pm10: float | None = None,
+    no2: float | None = None,
+    ozone: float | None = None,
+    fallback: float = 35.0,
+) -> float:
+    """Compute US EPA AQI (0-500) from the 4 criteria: PM2.5, PM10, NO2, and O3 (µg/m³)."""
+    subs = [
+        s
+        for s in (
+            _pollutant_sub_aqi("pm2_5", pm2_5),
+            _pollutant_sub_aqi("pm10", pm10),
+            _pollutant_sub_aqi("no2", no2),
+            _pollutant_sub_aqi("ozone", ozone),
+        )
+        if s is not None
+    ]
+    if not subs:
+        return round(float(fallback), 1)
+    return round(max(subs), 1)
 
 
 def london_diurnal_traffic_factor(now: datetime | None = None) -> float:
@@ -137,8 +188,8 @@ def default_baselines() -> dict[str, dict[str, Any]]:
             "endpoint": "https://air-quality-api.open-meteo.com/v1/air-quality",
             "status": "fallback",
             "fetched_at": now,
-            "primary_metric": "european_aqi",
-            "value": 28.0,
+            "primary_metric": "us_aqi",
+            "value": 35.0,
             "unit": "AQI",
             "secondary": {
                 "pm2_5": 6.2,
@@ -189,7 +240,9 @@ def fetch_weather(client: httpx.Client, districts: list[dict[str, Any]] | None =
     resp = client.get(url)
     resp.raise_for_status()
     payload = resp.json()
-    entries = payload if isinstance(payload, list) else [payload]
+    entries = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    if not entries:
+        raise ValueError("Empty or malformed Open-Meteo weather payload")
 
     district_values: dict[str, dict[str, float]] = {}
     temps: list[float] = []
@@ -199,7 +252,14 @@ def fetch_weather(client: httpx.Client, districts: list[dict[str, Any]] | None =
     pressures: list[float] = []
 
     for idx, item in enumerate(entries):
-        cur = item.get("current") or {}
+        if not isinstance(item, dict):
+            continue
+        cur = item.get("current")
+        if not isinstance(cur, dict) or not cur:
+            continue
+        # Require at least one non-null primary weather observation in this entry
+        if cur.get("temperature_2m") is None and cur.get("wind_speed_10m") is None and cur.get("relative_humidity_2m") is None:
+            continue
         t = round(_safe_float(cur.get("temperature_2m"), 9.5), 2)
         h = round(_safe_float(cur.get("relative_humidity_2m"), 76.0), 1)
         w = round(_safe_float(cur.get("wind_speed_10m"), 4.0), 2)
@@ -219,7 +279,10 @@ def fetch_weather(client: httpx.Client, districts: list[dict[str, Any]] | None =
                 "pressure_hpa": pr,
             }
 
-    n = max(len(temps), 1)
+    if not temps:
+        raise ValueError("Open-Meteo weather payload contained no valid current observations")
+
+    n = len(temps)
     return {
         "domain": "weather",
         "provider": "Open-Meteo Forecast",
@@ -244,13 +307,15 @@ def fetch_air_quality(client: httpx.Client, districts: list[dict[str, Any]] | No
     url = (
         f"https://air-quality-api.open-meteo.com/v1/air-quality"
         f"?latitude={lats}&longitude={lons}"
-        f"&current=european_aqi,pm2_5,pm10,nitrogen_dioxide,ozone"
+        f"&current=us_aqi,pm2_5,pm10,nitrogen_dioxide,ozone"
         f"&timezone=Europe%2FLondon"
     )
     resp = client.get(url)
     resp.raise_for_status()
     payload = resp.json()
-    entries = payload if isinstance(payload, list) else [payload]
+    entries = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    if not entries:
+        raise ValueError("Empty or malformed Open-Meteo air quality payload")
 
     district_values: dict[str, dict[str, float]] = {}
     aqis: list[float] = []
@@ -260,12 +325,30 @@ def fetch_air_quality(client: httpx.Client, districts: list[dict[str, Any]] | No
     ozones: list[float] = []
 
     for idx, item in enumerate(entries):
-        cur = item.get("current") or {}
-        aqi = round(_safe_float(cur.get("european_aqi"), 28.0), 1)
-        pm25 = round(_safe_float(cur.get("pm2_5"), 6.0), 2)
-        pm10 = round(_safe_float(cur.get("pm10"), 11.0), 2)
-        no2 = round(_safe_float(cur.get("nitrogen_dioxide"), 16.0), 2)
-        o3 = round(_safe_float(cur.get("ozone"), 42.0), 2)
+        if not isinstance(item, dict):
+            continue
+        cur = item.get("current")
+        if not isinstance(cur, dict) or not cur:
+            continue
+        raw_pm25 = cur.get("pm2_5")
+        raw_pm10 = cur.get("pm10")
+        raw_no2 = cur.get("nitrogen_dioxide")
+        raw_o3 = cur.get("ozone")
+        raw_us_aqi = cur.get("us_aqi")
+        if all(v is None for v in (raw_pm25, raw_pm10, raw_no2, raw_o3, raw_us_aqi)):
+            continue
+        pm25 = round(_safe_float(raw_pm25, 6.0), 2)
+        pm10 = round(_safe_float(raw_pm10, 11.0), 2)
+        no2 = round(_safe_float(raw_no2, 16.0), 2)
+        o3 = round(_safe_float(raw_o3, 42.0), 2)
+        calc_aqi = compute_us_aqi(
+            pm2_5=pm25 if raw_pm25 is not None else None,
+            pm10=pm10 if raw_pm10 is not None else None,
+            no2=no2 if raw_no2 is not None else None,
+            ozone=o3 if raw_o3 is not None else None,
+            fallback=35.0,
+        )
+        aqi = round(max(_safe_float(raw_us_aqi, calc_aqi), calc_aqi), 1) if raw_us_aqi is not None else calc_aqi
         aqis.append(aqi)
         pm25s.append(pm25)
         pm10s.append(pm10)
@@ -280,14 +363,17 @@ def fetch_air_quality(client: httpx.Client, districts: list[dict[str, Any]] | No
                 "ozone": o3,
             }
 
-    n = max(len(aqis), 1)
+    if not aqis:
+        raise ValueError("Open-Meteo air quality payload contained no valid current observations")
+
+    n = len(aqis)
     return {
         "domain": "air_quality",
         "provider": "Open-Meteo Air Quality",
         "endpoint": "https://air-quality-api.open-meteo.com/v1/air-quality",
         "status": "live",
         "fetched_at": _now_iso(),
-        "primary_metric": "european_aqi",
+        "primary_metric": "us_aqi",
         "value": round(sum(aqis) / n, 1),
         "unit": "AQI",
         "secondary": {
@@ -357,7 +443,12 @@ def fetch_traffic(client: httpx.Client, _districts: list[dict[str, Any]] | None 
     }
 
 
-def fetch_energy(client: httpx.Client, _districts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def fetch_energy(
+    client: httpx.Client,
+    _districts: list[dict[str, Any]] | None = None,
+    previous_energy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prev_sec = (previous_energy or {}).get("secondary") or {}
     # 1. Official 5-minute GB national electricity demand (MW) from Elexon BMRS
     national_mw: float | None = None
     try:
@@ -375,10 +466,10 @@ def fetch_energy(client: httpx.Client, _districts: list[dict[str, Any]] | None =
 
     # 2. Official London Region 13 live carbon intensity & generation mix from NESO
     neso_ok = False
-    carbon_gco2 = 185.0
-    intensity_idx = "moderate"
-    renewable_pct = 34.0
-    low_carbon_pct = 46.0
+    carbon_gco2 = _safe_float(prev_sec.get("carbon_intensity_gco2"), 185.0)
+    intensity_idx = str(prev_sec.get("intensity_index") or "moderate")
+    renewable_pct = _safe_float(prev_sec.get("renewable_share_pct"), 34.0)
+    low_carbon_pct = _safe_float(prev_sec.get("low_carbon_pct"), 46.0)
     try:
         c_resp = client.get(NESO_LONDON_CARBON_URL, headers={"Accept": "application/json"})
         c_resp.raise_for_status()
@@ -390,8 +481,8 @@ def fetch_energy(client: httpx.Client, _districts: list[dict[str, Any]] | None =
             raw_intensity = intensity_obj.get("actual")
             if raw_intensity is None:
                 raw_intensity = intensity_obj.get("forecast", 180.0)
-            carbon_gco2 = _safe_float(raw_intensity, 180.0)
-            intensity_idx = str(intensity_obj.get("index", "moderate"))
+            carbon_gco2 = _safe_float(raw_intensity, carbon_gco2)
+            intensity_idx = str(intensity_obj.get("index", intensity_idx))
 
             gen_mix = latest_slot.get("generationmix", [])
             renewable_fuels = {"wind", "solar", "hydro", "biomass"}
@@ -414,7 +505,8 @@ def fetch_energy(client: httpx.Client, _districts: list[dict[str, Any]] | None =
         raise RuntimeError("Both Elexon BMRS and NESO London energy APIs failed")
 
     if national_mw is None:
-        national_mw = 34500.0
+        prev_nat = _safe_float((previous_energy or {}).get("value"), 34500.0)
+        national_mw = prev_nat if prev_nat > 0 else 34500.0
 
     london_total_mw = round(national_mw * LONDON_ENERGY_SHARE, 1)
 
@@ -459,7 +551,10 @@ def poll_all_sources(
     with httpx.Client(timeout=15.0, follow_redirects=True) as client:
         for domain, fn in fetchers.items():
             try:
-                baselines[domain] = fn(client, districts)
+                if domain == "energy":
+                    baselines[domain] = fetch_energy(client, districts, previous_energy=baselines.get("energy"))
+                else:
+                    baselines[domain] = fn(client, districts)
                 logger.info(
                     "[API LIVE] %s -> %s %s (%s)",
                     domain,
@@ -470,7 +565,9 @@ def poll_all_sources(
             except Exception as exc:
                 logger.warning("[API FALLBACK] %s fetch failed: %s", domain, exc)
                 fallback_copy = dict(baselines[domain])
-                fallback_copy["status"] = "cached" if fallback_copy.get("status") == "live" else "fallback"
+                fallback_copy["status"] = (
+                    "cached" if fallback_copy.get("status") in ("live", "cached") else "fallback"
+                )
                 baselines[domain] = fallback_copy
 
     return baselines

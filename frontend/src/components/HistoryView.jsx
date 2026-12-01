@@ -216,11 +216,11 @@ const DOMAIN_CONFIGS = [
     axisSuffix: '',
     formatVal: (v) => Number(v).toFixed(1),
     getLevel: (v) => {
-      if (v <= 20) return { label: 'İyi', badge: 'bg-emerald-100 text-emerald-700', bar: 'bg-emerald-500' }
-      if (v <= 40) return { label: 'Makul', badge: 'bg-emerald-100 text-emerald-700', bar: 'bg-teal-500' }
-      if (v <= 60) return { label: 'Orta', badge: 'bg-amber-100 text-amber-800', bar: 'bg-amber-500' }
-      if (v <= 80) return { label: 'Kötü', badge: 'bg-orange-100 text-orange-800', bar: 'bg-orange-500' }
-      return { label: 'Çok Kötü', badge: 'bg-rose-100 text-rose-700', bar: 'bg-rose-500' }
+      if (v <= 50) return { label: 'İyi', badge: 'bg-emerald-100 text-emerald-700', bar: 'bg-emerald-500' }
+      if (v <= 100) return { label: 'Orta', badge: 'bg-amber-100 text-amber-800', bar: 'bg-amber-500' }
+      if (v <= 150) return { label: 'Hassas', badge: 'bg-orange-100 text-orange-800', bar: 'bg-orange-500' }
+      if (v <= 200) return { label: 'Sağlıksız', badge: 'bg-rose-100 text-rose-700', bar: 'bg-rose-500' }
+      return { label: 'Çok Sağlıksız', badge: 'bg-rose-100 text-rose-700', bar: 'bg-rose-600' }
     },
     formatDelta: (delta) => {
       const abs = Math.round(Math.abs(delta))
@@ -230,8 +230,10 @@ const DOMAIN_CONFIGS = [
     },
     extraTooltip: (pt) => {
       const items = []
-      if (pt.pm2_5 != null) items.push(`İnce Toz: ${Number(pt.pm2_5).toFixed(1)}`)
-      if (pt.pm10 != null) items.push(`Toz Oranı: ${Number(pt.pm10).toFixed(1)}`)
+      if (pt.pm2_5 != null) items.push(`PM2.5: ${Number(pt.pm2_5).toFixed(1)} µg/m³`)
+      if (pt.pm10 != null) items.push(`PM10: ${Number(pt.pm10).toFixed(1)} µg/m³`)
+      if (pt.no2 != null) items.push(`NO₂: ${Number(pt.no2).toFixed(1)} µg/m³`)
+      if (pt.ozone != null) items.push(`O₃: ${Number(pt.ozone).toFixed(1)} µg/m³`)
       return items
     },
   },
@@ -340,7 +342,9 @@ const HistoryChartCard = memo(function HistoryChartCard({ cfg, series }) {
     let sum = 0
     let count = 0
     for (let i = 0; i < series.length; i += 1) {
-      const n = Number(series[i]?.[cfg.key])
+      const raw = series[i]?.[cfg.key]
+      if (raw == null || raw === '') continue
+      const n = Number(raw)
       if (!Number.isFinite(n)) continue
       if (n < min) min = n
       if (n > max) max = n
@@ -965,11 +969,29 @@ function HistoryView() {
                     )}
                     {cfg.key === 'air_quality' && sec.avg_pm2_5 != null && (
                       <>
-                        <span className="inline-flex items-center rounded-lg bg-emerald-50/90 px-2 py-1 text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-100">
-                          İnce Toz: {sec.avg_pm2_5}
+                        <span
+                          title="PM2.5 (µg/m³) — İnce partikül yoğunluğu"
+                          className="inline-flex items-center rounded-lg bg-emerald-50/90 px-2 py-1 text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-100"
+                        >
+                          PM2.5: {sec.avg_pm2_5}
                         </span>
-                        <span className="inline-flex items-center rounded-lg bg-slate-100/90 px-2 py-1 text-[11px] font-semibold text-slate-700 ring-1 ring-slate-200/70">
-                          Toz: {sec.avg_pm10 ?? '—'}
+                        <span
+                          title="PM10 (µg/m³) — Genel toz yoğunluğu"
+                          className="inline-flex items-center rounded-lg bg-slate-100/90 px-2 py-1 text-[11px] font-semibold text-slate-700 ring-1 ring-slate-200/70"
+                        >
+                          PM10: {sec.avg_pm10 ?? '—'}
+                        </span>
+                        <span
+                          title="NO₂ (µg/m³) — Azot Dioksit yoğunluğu"
+                          className="inline-flex items-center rounded-lg bg-teal-50/90 px-2 py-1 text-[11px] font-semibold text-teal-800 ring-1 ring-teal-100"
+                        >
+                          NO₂: {sec.avg_no2 ?? '—'}
+                        </span>
+                        <span
+                          title="O₃ (µg/m³) — Yer seviyesi Ozon yoğunluğu"
+                          className="inline-flex items-center rounded-lg bg-cyan-50/90 px-2 py-1 text-[11px] font-semibold text-cyan-800 ring-1 ring-cyan-100"
+                        >
+                          O₃: {sec.avg_ozone ?? '—'}
                         </span>
                       </>
                     )}

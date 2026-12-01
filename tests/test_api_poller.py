@@ -99,16 +99,31 @@ def test_fetch_weather_multi_district() -> None:
 
 def test_fetch_air_quality_multi_district() -> None:
     fake_payload = [
-        {"current": {"european_aqi": 24, "pm2_5": 5.0, "pm10": 10.0, "nitrogen_dioxide": 14.0, "ozone": 40.0}},
-        {"current": {"european_aqi": 36, "pm2_5": 9.0, "pm10": 18.0, "nitrogen_dioxide": 22.0, "ozone": 44.0}},
+        {"current": {"us_aqi": 34, "pm2_5": 5.0, "pm10": 10.0, "nitrogen_dioxide": 14.0, "ozone": 40.0}},
+        {"current": {"us_aqi": 38, "pm2_5": 9.0, "pm10": 18.0, "nitrogen_dioxide": 188.0, "ozone": 44.0}},
     ]
     client = _FakeClient({"https://air-quality-api.open-meteo.com/v1/air-quality": _FakeResponse(fake_payload)})
     result = api_poller.fetch_air_quality(client, SAMPLE_DISTRICTS)  # type: ignore[arg-type]
 
     assert result["status"] == "live"
-    assert result["value"] == 30.0
+    assert result["primary_metric"] == "us_aqi"
+    # District 1: max(api_us_aqi=34, calc=27.8) = 34.0
+    # District 2: NO2=188 µg/m³ -> US AQI 100.0 drives max(38, 100) = 100.0 -> city avg = 67.0
+    assert result["value"] == 67.0
     assert result["secondary"]["pm2_5"] == 7.0
-    assert result["district_values"]["greenwich"]["value"] == 36.0
+    assert result["secondary"]["no2"] == 101.0
+    assert result["secondary"]["ozone"] == 42.0
+    assert result["district_values"]["westminster"]["value"] == 34.0
+    assert result["district_values"]["greenwich"]["value"] == 100.0
+    assert result["district_values"]["greenwich"]["no2"] == 188.0
+    assert result["district_values"]["greenwich"]["ozone"] == 44.0
+
+
+def test_compute_us_aqi_includes_no2_and_ozone() -> None:
+    # Elevated NO2 (188 µg/m³ -> US AQI 100) drives overall AQI even when PM is low
+    assert api_poller.compute_us_aqi(pm2_5=4.0, pm10=10.0, no2=188.0, ozone=40.0) == 100.0
+    # Elevated Ozone (137 µg/m³ -> US AQI 100) drives overall AQI even when PM and NO2 are low
+    assert api_poller.compute_us_aqi(pm2_5=4.0, pm10=10.0, no2=15.0, ozone=137.0) == 100.0
 
 
 def test_fetch_weather_and_aqi_handle_nulls_and_zeroes() -> None:
@@ -126,11 +141,11 @@ def test_fetch_weather_and_aqi_handle_nulls_and_zeroes() -> None:
     aqi_payload = [
         {
             "current": {
-                "european_aqi": None,
+                "us_aqi": None,
                 "pm2_5": 0.0,
                 "pm10": 0.0,
                 "nitrogen_dioxide": None,
-                "ozone": 35.0,
+                "ozone": 53.0,
             }
         }
     ]
@@ -146,9 +161,11 @@ def test_fetch_weather_and_aqi_handle_nulls_and_zeroes() -> None:
     assert w["secondary"]["wind_speed_ms"] == 0.0
 
     aq = api_poller.fetch_air_quality(client, [SAMPLE_DISTRICTS[0]])  # type: ignore[arg-type]
-    assert aq["value"] == 28.0
+    # Ozone=53 µg/m³ -> US AQI sub-index 25.0 drives AQI when PM2.5/PM10 are 0 and NO2/us_aqi are None
+    assert aq["value"] == 25.0
     assert aq["secondary"]["pm2_5"] == 0.0
     assert aq["secondary"]["pm10"] == 0.0
+    assert aq["secondary"]["ozone"] == 53.0
 
 
 def test_fetch_energy_survives_neso_failure_when_elexon_succeeds() -> None:
@@ -233,3 +250,48 @@ def test_london_districts_metadata_is_singular_and_valid() -> None:
         assert 51.25 <= float(d["lat"]) <= 51.72
         assert -0.55 <= float(d["lon"]) <= 0.35
         assert len(d["tfl_corridors"]) >= 2
+
+
+def test_tfl_plural_closures_and_energy_partial_fallback_and_validation() -> None:
+    # Plural "Closures" must map to rank 5 (closure), not fallback rank 1
+    fake_corridors = [
+        {"displayName": "Blackwall Tunnel", "statusSeverity": "Closures", "statusSeverityDescription": "Closed"},
+    ]
+    client = _FakeClient({api_poller.TFL_ROAD_URL: _FakeResponse(fake_corridors)})
+    tr = api_poller.fetch_traffic(client)  # type: ignore[arg-type]
+    assert tr["corridor_statuses"]["Blackwall Tunnel"]["rank"] == 5
+    assert tr["secondary"]["disrupted_corridors"] == 1
+
+    # Partial energy failure must preserve previous live values instead of hardcoded defaults
+    prev_energy = {
+        "value": 41200.0,
+        "status": "live",
+        "secondary": {
+            "carbon_intensity_gco2": 112.0,
+            "intensity_index": "low",
+            "renewable_share_pct": 58.0,
+            "low_carbon_pct": 71.0,
+        },
+    }
+    e_client = _FakeClient(
+        {
+            api_poller.ELEXON_DEMAND_URL: _FakeResponse([{"demand": 42000.0}]),
+            api_poller.NESO_LONDON_CARBON_URL: _FakeResponse({"error": "down"}, status_code=503),
+        }
+    )
+    en = api_poller.fetch_energy(e_client, previous_energy=prev_energy)  # type: ignore[arg-type]
+    assert en["value"] == 42000.0
+    assert en["secondary"]["carbon_intensity_gco2"] == 112.0
+    assert en["secondary"]["renewable_share_pct"] == 58.0
+
+    # Empty weather / air quality payloads must raise ValueError instead of emitting 0.0 as live
+    empty_client = _FakeClient(
+        {
+            "https://api.open-meteo.com/v1/forecast": _FakeResponse([]),
+            "https://air-quality-api.open-meteo.com/v1/air-quality": _FakeResponse([]),
+        }
+    )
+    with pytest.raises(ValueError):
+        api_poller.fetch_weather(empty_client, SAMPLE_DISTRICTS)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        api_poller.fetch_air_quality(empty_client, SAMPLE_DISTRICTS)  # type: ignore[arg-type]

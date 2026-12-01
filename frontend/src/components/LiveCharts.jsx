@@ -64,11 +64,11 @@ const CHARTS = [
     axisSuffix: '',
     formatVal: (v) => Number(v).toFixed(1),
     getLevel: (v) => {
-      if (v <= 20) return { label: 'İyi', badge: 'bg-emerald-100 text-emerald-700' }
-      if (v <= 40) return { label: 'Makul', badge: 'bg-emerald-100 text-emerald-700' }
-      if (v <= 60) return { label: 'Orta', badge: 'bg-amber-100 text-amber-800' }
-      if (v <= 80) return { label: 'Kötü', badge: 'bg-orange-100 text-orange-800' }
-      return { label: 'Çok Kötü', badge: 'bg-rose-100 text-rose-700' }
+      if (v <= 50) return { label: 'İyi', badge: 'bg-emerald-100 text-emerald-700' }
+      if (v <= 100) return { label: 'Orta', badge: 'bg-amber-100 text-amber-800' }
+      if (v <= 150) return { label: 'Hassas', badge: 'bg-orange-100 text-orange-800' }
+      if (v <= 200) return { label: 'Sağlıksız', badge: 'bg-rose-100 text-rose-700' }
+      return { label: 'Çok Sağlıksız', badge: 'bg-rose-100 text-rose-700' }
     },
   },
   {
@@ -346,7 +346,9 @@ function LiveCharts({ timeseries = [], dailySummary = null, isLive = true }) {
       let latest = 0
 
       for (let i = 0; i < timeseries.length; i += 1) {
-        const n = Number(timeseries[i]?.[cfg.key])
+        const raw = timeseries[i]?.[cfg.key]
+        if (raw == null || raw === '') continue
+        const n = Number(raw)
         if (!Number.isFinite(n)) continue
         if (count === 0) first = n
         latest = n

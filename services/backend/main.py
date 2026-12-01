@@ -23,6 +23,7 @@ import httpx
 import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from datetime import date as date_type
@@ -75,7 +76,7 @@ REDIS_ANOMALY_KEY = "smartcity:control:anomaly"
 REDIS_INFRA_SPARK_KEY = "smartcity:infra:spark"
 REDIS_INFRA_GEN_KEY = "smartcity:infra:generator"
 REDIS_INTERNET_KEY = "smartcity:infra:internet"
-REDIS_HISTORY_CACHE_PREFIX = "smartcity:history:v1:"
+REDIS_HISTORY_CACHE_PREFIX = "smartcity:history:v3:"
 
 
 class ConnectionManager:
@@ -99,12 +100,17 @@ class ConnectionManager:
     def disconnect(self, ws: WebSocket) -> None:
         self.active.pop(ws, None)
 
-    async def send_personal(self, ws: WebSocket, message: str) -> None:
+    async def send_personal(self, ws: WebSocket, message: str) -> bool:
         lock = self.active.get(ws)
         if lock is None:
-            return
-        async with lock:
-            await asyncio.wait_for(ws.send_text(message), timeout=self.send_timeout)
+            return False
+        try:
+            async with lock:
+                await asyncio.wait_for(ws.send_text(message), timeout=self.send_timeout)
+            return True
+        except Exception:
+            self.active.pop(ws, None)
+            return False
 
     def enqueue_frame(self, message: str) -> None:
         """Keep only the freshest snapshot if broadcasters are mid-flush (O(1) RAM)."""
@@ -121,6 +127,12 @@ class ConnectionManager:
         except Exception:
             return ws
 
+    async def _close_evicted(self, ws: WebSocket) -> None:
+        try:
+            await asyncio.wait_for(ws.close(code=1001), timeout=1.0)
+        except Exception:
+            pass
+
     async def broadcast(self, message: str) -> None:
         targets = list(self.active.items())
         if not targets:
@@ -129,14 +141,17 @@ class ConnectionManager:
             *(self._send_one(ws, lock, message) for ws, lock in targets),
             return_exceptions=True,
         )
+        evicted: list[WebSocket] = []
         for item in results:
             if isinstance(item, WebSocket):
                 self.active.pop(item, None)
                 self.dropped_slow_clients += 1
-                try:
-                    await item.close(code=1001)
-                except Exception:
-                    pass
+                evicted.append(item)
+        if evicted:
+            await asyncio.gather(
+                *(self._close_evicted(ws) for ws in evicted),
+                return_exceptions=True,
+            )
 
     async def broadcaster_loop(self) -> None:
         while True:
@@ -206,11 +221,21 @@ async def auto_backfill_loop() -> None:
 
 
 async def redis_listener() -> None:
-    assert redis_client is not None
+    """Subscribe to Redis Pub/Sub on a dedicated no-read-timeout connection."""
     while True:
+        sub_client = None
         pubsub = None
         try:
-            pubsub = redis_client.pubsub()
+            sub_client = aioredis.Redis(
+                host=REDIS_HOST,
+                port=REDIS_PORT,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=None,
+                socket_keepalive=True,
+                health_check_interval=15,
+            )
+            pubsub = sub_client.pubsub()
             await pubsub.subscribe(REDIS_PUBSUB_CHANNEL)
             logger.info("Subscribed to Redis channel %s", REDIS_PUBSUB_CHANNEL)
             async for msg in pubsub.listen():
@@ -223,12 +248,22 @@ async def redis_listener() -> None:
                     await pubsub.aclose()
                 except Exception:
                     pass
+            if sub_client is not None:
+                try:
+                    await sub_client.aclose()
+                except Exception:
+                    pass
             break
         except Exception as exc:
             logger.warning("Redis pubsub reconnecting after error: %s", exc)
             if pubsub is not None:
                 try:
                     await pubsub.aclose()
+                except Exception:
+                    pass
+            if sub_client is not None:
+                try:
+                    await sub_client.aclose()
                 except Exception:
                     pass
             await asyncio.sleep(2.0)
@@ -311,19 +346,20 @@ def _require_redis() -> aioredis.Redis:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
+async def health() -> JSONResponse:
     redis_ok = False
     if redis_client:
         try:
             redis_ok = bool(await redis_client.ping())
         except Exception:
             redis_ok = False
-    return {
+    body = {
         "status": "ok" if redis_ok else "degraded",
         "redis": redis_ok,
         "clients": len(manager.active),
         "max_clients": manager.max_clients,
     }
+    return JSONResponse(content=body, status_code=200 if redis_ok else 503)
 
 
 @app.get("/api/system")
@@ -637,7 +673,7 @@ async def trigger_storage_backfill(req: BackfillRequest | None = None) -> dict[s
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Manual MSSQL backfill failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"MSSQL backfill failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail="MSSQL backfill failed") from exc
 
     if result.get("total_rows_inserted", 0) > 0:
         result["cache_keys_cleared"] = await _clear_history_cache()
@@ -659,11 +695,16 @@ async def websocket_live(ws: WebSocket) -> None:
                     await manager.send_personal(ws, latest)
             except Exception:
                 pass
-        while True:
+        while ws in manager.active:
             try:
                 await asyncio.wait_for(ws.receive_text(), timeout=30.0)
             except asyncio.TimeoutError:
-                await manager.send_personal(ws, json.dumps({"type": "heartbeat", "ts": time.time()}))
+                sent = await manager.send_personal(
+                    ws,
+                    json.dumps({"type": "heartbeat", "ts": time.time()}, separators=(",", ":")),
+                )
+                if not sent:
+                    break
     except WebSocketDisconnect:
         manager.disconnect(ws)
     except Exception:

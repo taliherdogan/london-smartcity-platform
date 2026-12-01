@@ -42,24 +42,32 @@ export const DOMAIN_INFO_NOTES = {
     ],
   },
   air_quality: {
-    title: 'Hava Kalitesi (Avrupa AQI)',
+    title: 'Hava Kalitesi (US EPA AQI)',
     description:
-      'Avrupa Hava Kalitesi İndeksi’ne (EAQI) göre hesaplanır. Düşük puan daha temiz hava anlamına gelir.',
+      'ABD Çevre Koruma Ajansı (US EPA AQI) standardına göre 4 canlı kirletici kriterinden (PM2.5, PM10, NO₂, O₃) hesaplanır. En yüksek alt indekse sahip kirletici genel skoru belirler; düşük puan daha temiz hava anlamına gelir.',
     scale: [
-      { label: 'İyi', range: '0 – 20 puan', dot: 'bg-emerald-600' },
-      { label: 'Makul', range: '21 – 40 puan', dot: 'bg-teal-500' },
-      { label: 'Orta', range: '41 – 60 puan', dot: 'bg-amber-500' },
-      { label: 'Kötü', range: '61 – 80 puan', dot: 'bg-orange-500' },
-      { label: 'Çok Kötü', range: '81+ puan', dot: 'bg-rose-500' },
+      { label: 'İyi', range: '0 – 50 puan', dot: 'bg-emerald-600' },
+      { label: 'Orta', range: '51 – 100 puan', dot: 'bg-amber-500' },
+      { label: 'Hassas', range: '101 – 150 puan', dot: 'bg-orange-500' },
+      { label: 'Sağlıksız', range: '151 – 200 puan', dot: 'bg-rose-500' },
+      { label: 'Çok Sağlıksız', range: '201+ puan', dot: 'bg-rose-700' },
     ],
     details: [
       {
-        term: 'İnce Toz (PM2.5)',
-        text: '2.5 mikrondan küçük partikül yoğunluğudur (µg/m³). Düşük olması sağlıklıdır.',
+        term: 'PM2.5 (İnce Toz)',
+        text: '2.5 mikrondan küçük solunabilir partikül yoğunluğudur (µg/m³).',
       },
       {
-        term: 'Toz Oranı (PM10)',
+        term: 'PM10 (Toz Oranı)',
         text: '10 mikrondan küçük genel toz ve partikül yoğunluğudur (µg/m³).',
+      },
+      {
+        term: 'NO₂ (Azot Dioksit)',
+        text: 'Özellikle trafik ve yakıt kaynaklı gaz kirleticidir (µg/m³). Yüksek düzeyde solunum yolu riskini artırır.',
+      },
+      {
+        term: 'O₃ (Ozon)',
+        text: 'Yer seviyesi ozon yoğunluğudur (µg/m³). Solunum yolu hassasiyetini ve boğaz tahrişini artırabilir.',
       },
     ],
   },

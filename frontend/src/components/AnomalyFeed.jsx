@@ -10,6 +10,7 @@ import {
   GitMerge,
   HelpCircle,
   Info,
+  Route,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -93,6 +94,7 @@ function formatDuration(seconds) {
 }
 
 function formatCleanValue(val, domain) {
+  if (val == null || val === '') return '—'
   const num = Number(val)
   if (!Number.isFinite(num)) return val
   if (domain === 'energy') return formatInt(num)
@@ -102,8 +104,8 @@ function formatCleanValue(val, domain) {
 }
 
 function getComparisonInfo(al) {
-  const val = Number(al.value)
-  const base = Number(al.baseline_value)
+  const val = al.value == null || al.value === '' ? NaN : Number(al.value)
+  const base = al.baseline_value == null || al.baseline_value === '' ? NaN : Number(al.baseline_value)
   if (!Number.isFinite(val) || !Number.isFinite(base) || base <= 0) {
     return {
       text: 'Sınır aşıldı',
@@ -160,6 +162,80 @@ function getComparisonInfo(al) {
   }
 }
 
+function getReadableMethodText(al) {
+  const raw = String(al.method || '').trim()
+  if (al.domain === 'composite' || /çapraz|korelasyon/i.test(raw)) {
+    return 'Birden fazla alanda eşzamanlı etki'
+  }
+  if (!raw) return ''
+  if (/tfl|saatlik\s*akış/i.test(raw)) {
+    return 'Saatlik normal akışla karşılaştırıldı'
+  }
+  if (/ilçe\s*\+\s*londra/i.test(raw)) {
+    return 'İlçe ve Londra normaliyle karşılaştırıldı'
+  }
+  if (/londra\s*geneli|32\s*bölge|medyan/i.test(raw)) {
+    return 'Londra normaliyle karşılaştırıldı'
+  }
+  if (/ilçe\s*ortalaması|ewma|adaptif|z-?score|sapma|%\s*fark/i.test(raw)) {
+    return 'İlçe normaliyle karşılaştırıldı'
+  }
+  return raw
+}
+
+function getReadableThresholdInfo(al) {
+  if (al.domain === 'traffic') {
+    return {
+      warning: 'Hız %20 ve üzeri düşerse',
+      critical: 'Hız %35 ve üzeri düşerse',
+    }
+  }
+  if (al.domain === 'air_quality') {
+    return {
+      warning: 'Kirlilik %25 (+10 puan) artarsa',
+      critical: 'Kirlilik %50 (+20 puan) artarsa',
+    }
+  }
+  if (al.domain === 'energy') {
+    return {
+      warning: 'Tüketim %15 artar veya düşerse',
+      critical: 'Tüketim %30 artar veya düşerse',
+    }
+  }
+  if (al.domain === 'weather') {
+    const isWind =
+      al.metric_label === 'Rüzgar Hızı' || al.unit === 'km/s' || al.unit === 'm/s'
+    if (isWind) {
+      return {
+        warning: 'Rüzgar %35 (+10 km/s) artarsa',
+        critical: 'Rüzgar %65 (+20 km/s) artarsa',
+      }
+    }
+    return {
+      warning: 'Sıcaklık 3 °C artar veya düşerse',
+      critical: 'Sıcaklık 5,5 °C artar veya düşerse',
+    }
+  }
+  if (al.domain === 'composite') {
+    if (al.correlation_rule === 'multi_domain_stress') {
+      return { note: 'Aynı ilçede 3 veya daha fazla alanda eşzamanlı sorun' }
+    }
+    if (al.correlation_rule === 'weather_traffic') {
+      return { note: 'Olumsuz hava ve trafik yavaşlaması aynı anda' }
+    }
+    if (al.correlation_rule === 'traffic_air_quality') {
+      return { note: 'Yoğun trafik ve yüksek hava kirliliği aynı anda' }
+    }
+    if (al.correlation_rule === 'weather_energy') {
+      return { note: 'Olumsuz hava ve yüksek enerji yükü aynı anda' }
+    }
+  }
+  if (al.threshold_label && !String(al.threshold_label).includes('σ')) {
+    return { note: String(al.threshold_label) }
+  }
+  return null
+}
+
 function getMetricDisplayName(al) {
   if (al.metric_label) return al.metric_label
   if (al.domain === 'traffic') return 'Ortalama Hız'
@@ -174,20 +250,23 @@ function getMetricDisplayName(al) {
 
 function getReadableBaselineLabel(al) {
   const raw = (al.baseline_label || '').trim()
-  if (raw === 'Son 60 sn Ort.' || raw === 'Son 1 Dakika Ortalaması') {
-    return 'Son 1 dk ort.'
+  if (/medyan|londra/i.test(raw)) {
+    return 'Londra Normali'
   }
-  if (!raw || raw === 'Beklenen Normal' || raw === 'Normal Değer') {
-    if (al.domain === 'traffic') return 'Normal hız'
-    if (al.domain === 'air_quality') return 'Normal seviye'
-    if (al.domain === 'energy') return 'Normal yük'
-    if (al.domain === 'composite') return 'Normal referans'
+  if (
+    !raw ||
+    /ewma|adaptif|son 60 sn|son 1 dakika|beklenen normal|normal değer/i.test(raw)
+  ) {
+    if (al.domain === 'traffic') return 'Normal Hız'
+    if (al.domain === 'air_quality') return 'Normal Seviye'
+    if (al.domain === 'energy') return 'Normal Yük'
+    if (al.domain === 'composite') return 'Normal Düzey'
     if (al.domain === 'weather') {
       return al.unit === 'm/s' || al.unit === 'km/s' || al.metric_label === 'Rüzgar Hızı'
-        ? 'Normal rüzgar'
-        : 'Normal sıcaklık'
+        ? 'Normal Rüzgar'
+        : 'Normal Sıcaklık'
     }
-    return 'Normal değer'
+    return 'Normal Değer'
   }
   return raw
 }
@@ -196,25 +275,36 @@ function getPlainSummary(al) {
   let msg = (al.message || '').trim()
   if (!msg) return ''
 
-  // Strip redundant trailing value-only parentheticals already shown in the comparison box
-  // e.g. "(Hız: 20.2 km/s)", "(180 MW)", "(32.5 °C)", "(Ortalama: 28.4 km/s)"
+  // Strip statistical jargon like "(Sapma: +3.4σ)" or "(Z-Score: -4.1σ)" from the main card
   msg = msg
+    .replace(/\s*\((?:Sapma|Z-Score):\s*[+-]?[\d.,]+σ?\)\s*/gi, ' ')
+    .replace(/\badaptif normalin\b/gi, 'normal seyrinin')
     .replace(/\s*\(Hız:\s*[\d.,]+\s*km\/s\)\s*$/i, '')
     .replace(/\s*\(Ortalama:\s*[\d.,]+\s*[^)]+\)\s*$/i, '')
     .replace(/\s*\([\d.,]+\s*(?:MW|°C|km\/s|m\/s|puan)\)\s*$/i, '')
+    .replace(/\s{2,}/g, ' ')
     .trim()
 
-  // For Z-score messages like "Ortalama Hız son 1 dakikalık ortalamanın altına düştü: 19.5 km/s"
+  // Upgrade legacy Z-Score wording on previously cached/resolved alerts
+  if (/son 1 dakikalık ortalamanın (üzerine çıktı|altına düştü)/i.test(msg)) {
+    const isUp = /üzerine çıktı/i.test(msg)
+    const mName = getMetricDisplayName(al)
+    return isUp
+      ? `${mName} olağan seyrinin üzerine çıkarak ani yükseldi`
+      : `${mName} olağan seyrinin altına inerek ani düştü`
+  }
+
+  // For messages like "Ortalama Hız normalin altına düştü: 19.5 km/s"
   msg = msg.replace(/:\s*[\d.,]+\s*(?:km\/s|MW|°C|m\/s|puan)\s*$/i, '').trim()
 
   return msg
 }
 
 function getMeasuredMetricsText(al) {
-  if (al.domain === 'traffic') return 'Ortalama Hız, Yoğunluk, Yol Aksaması'
-  if (al.domain === 'air_quality') return 'Hava Kalitesi (AQI), İnce Toz (PM2.5)'
-  if (al.domain === 'weather') return 'Sıcaklık, Rüzgar Hızı'
-  if (al.domain === 'energy') return 'Bölgesel Enerji Yükü (MW)'
+  if (al.domain === 'traffic') return 'Ortalama Hız (km/s)'
+  if (al.domain === 'air_quality') return 'Hava Kalitesi Puanı (İnce Toz, NO₂, Ozon)'
+  if (al.domain === 'weather') return 'Sıcaklık (°C), Rüzgar Hızı (km/s)'
+  if (al.domain === 'energy') return 'Bölgesel Elektrik Yükü (MW)'
   if (al.domain === 'composite') {
     const rel = Array.isArray(al.related_domains) ? al.related_domains : []
     const names = rel.map((d) => DOMAIN_META[d]?.label).filter(Boolean)
@@ -230,8 +320,15 @@ function getAlertKey(al) {
   )
 }
 
+function getResolvedSortMs(al) {
+  const raw = al?.resolved_at || al?.last_seen_at || al?.timestamp || ''
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms : 0
+}
+
 function useAnimatedNumber(targetValue, duration = 380) {
-  const numericTarget = Number(targetValue)
+  const isEmpty = targetValue == null || targetValue === ''
+  const numericTarget = isEmpty ? NaN : Number(targetValue)
   const isNumeric = Number.isFinite(numericTarget)
   const [display, setDisplay] = useState(isNumeric ? numericTarget : targetValue)
   const prevRef = useRef(isNumeric ? numericTarget : targetValue)
@@ -330,36 +427,39 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
 
   const cardClass = isResolved
     ? 'border-emerald-200/85 border-l-emerald-500 bg-gradient-to-r from-emerald-50/40 via-white to-white hover:border-emerald-300 hover:shadow-emerald-500/10'
-    : isComposite
-      ? 'anomaly-live-indigo border-indigo-200/90 border-l-indigo-600 bg-gradient-to-r from-indigo-50/40 via-white to-white hover:border-indigo-300'
-      : isCrit
-        ? 'anomaly-live-rose border-rose-200/90 border-l-rose-500 bg-gradient-to-r from-rose-50/40 via-white to-white hover:border-rose-300'
+    : isCrit
+      ? 'anomaly-live-red border-red-200/90 border-l-red-600 bg-gradient-to-r from-red-50/45 via-white to-white hover:border-red-300'
+      : isComposite
+        ? 'anomaly-live-indigo border-indigo-200/90 border-l-indigo-600 bg-gradient-to-r from-indigo-50/40 via-white to-white hover:border-indigo-300'
         : 'anomaly-live-amber border-amber-200/90 border-l-amber-500 bg-gradient-to-r from-amber-50/35 via-white to-white hover:border-amber-300'
 
-  const liveBadgeClass = isComposite
-    ? 'bg-indigo-50 text-indigo-700 ring-indigo-200/80'
-    : isCrit
-      ? 'bg-rose-50 text-rose-700 ring-rose-200/80'
+  const liveBadgeClass = isCrit
+    ? 'bg-red-50 text-red-700 ring-red-200/80'
+    : isComposite
+      ? 'bg-indigo-50 text-indigo-700 ring-indigo-200/80'
       : 'bg-amber-50 text-amber-800 ring-amber-200/80'
 
-  const liveDotClass = isComposite ? 'bg-indigo-500' : isCrit ? 'bg-rose-500' : 'bg-amber-500'
+  const liveDotClass = isCrit ? 'bg-red-600' : isComposite ? 'bg-indigo-500' : 'bg-amber-500'
 
   const currentBoxToneClass = isResolved
     ? 'bg-white ring-emerald-200/60'
     : isValueFlashing
-      ? isComposite
-        ? 'bg-indigo-50/80 ring-indigo-300'
-        : isCrit
-          ? 'bg-rose-50/80 ring-rose-300'
+      ? isCrit
+        ? 'bg-red-50/80 ring-red-300'
+        : isComposite
+          ? 'bg-indigo-50/80 ring-indigo-300'
           : 'bg-amber-50/80 ring-amber-300'
-      : isComposite
-        ? 'bg-white ring-indigo-200/70'
-        : isCrit
-          ? 'bg-white ring-rose-200/70'
+      : isCrit
+        ? 'bg-white ring-red-200/70'
+        : isComposite
+          ? 'bg-white ring-indigo-200/70'
           : 'bg-white ring-amber-200/70'
 
   const relatedDomains = Array.isArray(al.related_domains) ? al.related_domains : []
+  const affectedRoads = Array.isArray(al.affected_roads) ? al.affected_roads.filter(Boolean) : []
   const summaryText = getPlainSummary(al)
+  const readableMethodText = getReadableMethodText(al)
+  const thresholdInfo = getReadableThresholdInfo(al)
 
   const isMultiDomainCount = isComposite && unit === 'alan'
   const showDeviationBar =
@@ -402,7 +502,7 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                   isResolved
                     ? 'bg-emerald-500 text-white shadow-emerald-500/20'
                     : isCrit
-                      ? 'bg-rose-600 text-white'
+                      ? 'bg-red-600 text-white'
                       : 'bg-amber-500 text-white'
                 }`}
               >
@@ -422,6 +522,17 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
               <span className={`inline-block rounded-md px-1.5 py-0.5 text-[10px] font-bold ${dMeta.pill}`}>
                 {dMeta.label}
               </span>
+
+              {affectedRoads.map((road) => (
+                <span
+                  key={road}
+                  title={`Etkilenen ana yol: ${road}`}
+                  className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 ring-1 ring-slate-200/80"
+                >
+                  <Route className="h-2.5 w-2.5 text-slate-500" />
+                  {road}
+                </span>
+              ))}
 
               {al.injected && (
                 <span className="inline-flex items-center gap-0.5 rounded-md bg-fuchsia-50 px-1.5 py-0.5 text-[10px] font-bold text-fuchsia-700 ring-1 ring-fuchsia-200/70">
@@ -497,10 +608,10 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
             className={`inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-extrabold transition-all duration-300 ${
               isResolved
                 ? 'bg-teal-100/80 text-teal-800 ring-1 ring-teal-200/70'
-                : isComposite
-                  ? 'bg-indigo-100 text-indigo-700'
-                  : isCrit
-                    ? 'bg-rose-100 text-rose-700'
+                : isCrit
+                  ? 'bg-red-100 text-red-700'
+                  : isComposite
+                    ? 'bg-indigo-100 text-indigo-700'
                     : 'bg-amber-100 text-amber-800'
             }`}
           >
@@ -535,10 +646,10 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                 } ${
                   isResolved
                     ? 'text-slate-700'
-                    : isComposite
-                      ? 'text-indigo-700'
-                      : isCrit
-                        ? 'text-rose-600'
+                    : isCrit
+                      ? 'text-red-600'
+                      : isComposite
+                        ? 'text-indigo-700'
                         : 'text-amber-700'
                 }`}
               >
@@ -592,10 +703,10 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                 className={`relative h-full overflow-hidden rounded-full transition-[width] duration-500 ease-out ${
                   isResolved
                     ? 'anomaly-bar-grow bg-gradient-to-r from-emerald-400 to-teal-500'
-                    : isComposite
-                      ? 'bg-gradient-to-r from-indigo-500 to-purple-500'
-                      : isCrit
-                        ? 'bg-gradient-to-r from-rose-500 to-pink-500'
+                    : isCrit
+                      ? 'bg-gradient-to-r from-red-600 to-red-500'
+                      : isComposite
+                        ? 'bg-gradient-to-r from-indigo-500 to-blue-500'
                         : 'bg-gradient-to-r from-amber-500 to-orange-500'
                 }`}
                 style={{ width: `${comp.fillPct}%` }}
@@ -626,10 +737,10 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                   className={`h-1.5 w-1.5 rounded-full ${!isResolved ? 'animate-pulse' : ''} ${
                     isResolved
                       ? 'bg-teal-500'
-                      : isComposite
-                        ? 'bg-indigo-500'
-                        : isCrit
-                          ? 'bg-rose-500'
+                      : isCrit
+                        ? 'bg-red-600'
+                        : isComposite
+                          ? 'bg-indigo-500'
                           : 'bg-amber-500'
                   }`}
                 />
@@ -708,10 +819,37 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                 <span className="font-mono font-semibold text-emerald-700">{resolvedTime}</span>
               </div>
             )}
-            {al.method && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Tespit Yöntemi:</span>
-                <span className="font-semibold text-slate-700">{al.method}</span>
+            {readableMethodText && (
+              <div className="flex items-start justify-between gap-2">
+                <span className="shrink-0 text-slate-400">Nasıl Tespit Edildi:</span>
+                <span className="text-right font-semibold text-slate-700">
+                  {readableMethodText}
+                </span>
+              </div>
+            )}
+            {thresholdInfo && (
+              <div className="flex items-start justify-between gap-2">
+                <span className="shrink-0 text-slate-400">Alarm Sınırları:</span>
+                {thresholdInfo.warning && thresholdInfo.critical ? (
+                  <div className="flex flex-col items-end gap-1 text-right">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+                      <span className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">
+                        Uyarı
+                      </span>
+                      <span>{thresholdInfo.warning}</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+                      <span className="inline-flex items-center rounded bg-red-100 px-1.5 py-0.5 text-[9px] font-bold text-red-700">
+                        Kritik
+                      </span>
+                      <span>{thresholdInfo.critical}</span>
+                    </span>
+                  </div>
+                ) : (
+                  <span className="text-right font-semibold text-slate-700">
+                    {thresholdInfo.note}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -728,6 +866,7 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
   const [showGuide, setShowGuide] = useState(false)
   const [expandedKey, setExpandedKey] = useState(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const listRef = useRef(null)
 
   const hasAlerts = alerts.length > 0
 
@@ -743,14 +882,51 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
     setExpandedKey((prev) => (prev === id ? null : id))
   }, [])
 
+  const prevActiveKeysRef = useRef(new Set())
+  const resolvedOrderMapRef = useRef(new Map())
+  const resolvedSeqRef = useRef(0)
+
   const { activeList, resolvedList } = useMemo(() => {
     const active = []
     const resolved = []
+    let total = 0
     for (const al of alerts) {
+      if (total >= 30) break
       if (al.is_grouped || al.district_id === 'london_wide') continue
       if (al.status === 'resolved') resolved.push(al)
       else active.push(al)
+      total += 1
     }
+
+    const nextActiveKeys = new Set(active.map(getAlertKey))
+    const prevActiveKeys = prevActiveKeysRef.current
+    for (const al of resolved) {
+      const k = getAlertKey(al)
+      if (prevActiveKeys.has(k)) {
+        resolvedSeqRef.current += 1
+        resolvedOrderMapRef.current.set(k, {
+          seq: resolvedSeqRef.current,
+          atMs: Math.max(getResolvedSortMs(al), Date.now()),
+        })
+      }
+    }
+    prevActiveKeysRef.current = nextActiveKeys
+
+    const orderMap = resolvedOrderMapRef.current
+    resolved.sort((a, b) => {
+      const ka = getAlertKey(a)
+      const kb = getAlertKey(b)
+      const ma = orderMap.get(ka)
+      const mb = orderMap.get(kb)
+      const msA = Math.max(getResolvedSortMs(a), ma?.atMs ?? 0)
+      const msB = Math.max(getResolvedSortMs(b), mb?.atMs ?? 0)
+      if (msB !== msA) return msB - msA
+      const seqDiff = (mb?.seq ?? 0) - (ma?.seq ?? 0)
+      if (seqDiff !== 0) return seqDiff
+      const startA = Date.parse(a?.started_at || a?.timestamp || '') || 0
+      const startB = Date.parse(b?.started_at || b?.timestamp || '') || 0
+      return startB - startA
+    })
     return { activeList: active, resolvedList: resolved }
   }, [alerts])
 
@@ -781,19 +957,19 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
   const hasActiveAny = activeCount > 0
 
   const topBarClass = hasActiveCritical
-    ? 'bg-gradient-to-r from-rose-600 via-pink-500 to-fuchsia-500'
+    ? 'bg-gradient-to-r from-red-600 via-red-500 to-red-400'
     : hasActiveAny
       ? 'bg-gradient-to-r from-amber-500 via-orange-500 to-amber-400'
       : 'bg-gradient-to-r from-emerald-500 via-teal-400 to-cyan-400'
 
   const headerIconClass = hasActiveCritical
-    ? 'bg-gradient-to-br from-rose-600 to-pink-600 shadow-rose-500/25'
+    ? 'bg-gradient-to-br from-red-600 to-red-700 shadow-red-500/25'
     : hasActiveAny
       ? 'bg-gradient-to-br from-amber-500 to-orange-600 shadow-amber-500/25'
       : 'bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-500/25'
 
   const dotBgClass = hasActiveCritical
-    ? 'bg-rose-500'
+    ? 'bg-red-600'
     : hasActiveAny
       ? 'bg-amber-500'
       : 'bg-emerald-500'
@@ -802,7 +978,17 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
     setViewMode(nextMode)
     setOnlyCritical(false)
     setDomainFilter('all')
+    if (listRef.current) {
+      listRef.current.scrollTop = 0
+    }
   }
+
+  const topResolvedKey = resolvedList.length > 0 ? getAlertKey(resolvedList[0]) : null
+  useEffect(() => {
+    if (viewMode === 'resolved' && listRef.current && listRef.current.scrollTop < 120) {
+      listRef.current.scrollTop = 0
+    }
+  }, [viewMode, topResolvedKey])
 
   return (
     <div className="perf-card relative flex h-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
@@ -862,24 +1048,27 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
           </div>
           <ul className="space-y-1.5">
             <li className="flex items-start gap-1.5">
-              <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+              <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-red-600" />
               <span>
-                <strong className="text-slate-800">Devam Eden:</strong> Trafik, hava veya enerjide
-                normalin dışına çıkan ve şu an süren durumlar burada canlı güncellenir.
+                <strong className="text-slate-800">Dinamik Normal &amp; % Fark Tespiti:</strong>{' '}
+                Her bölgenin kendi geçmiş normali ve 32 Londra bölgesinin ortancası dinamik olarak
+                hesaplanır; normal değere göre belirgin yüzde veya birim fark oluştuğunda Uyarı
+                (Sarı) veya Kritik (Kırmızı) alarm üretilir.
               </span>
             </li>
             <li className="flex items-start gap-1.5">
               <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
               <span>
                 <strong className="text-slate-800">Normale Dönenler:</strong> Sorun bittiğinde olay
-                otomatik kapanır ve ne kadar sürdüğüyle birlikte geçmiş sekmesine taşınır.
+                otomatik kapanır; Devam Eden + Normale Dönenler akışı toplam 30 kayıtla sınırlıdır.
               </span>
             </li>
             <li className="flex items-start gap-1.5">
               <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-indigo-500" />
               <span>
                 <strong className="text-slate-800">Çoklu Etki:</strong> Aynı bölgede birden fazla
-                alan (ör. hava durumu ve trafik) eşzamanlı etkilendiğinde tek kartta vurgulanır.
+                alan (ör. hava durumu ve trafik) eşzamanlı etkilendiğinde tek kartta vurgulanır;
+                kritik düzeydeki olaylar kırmızı renkle gösterilir.
               </span>
             </li>
           </ul>
@@ -899,7 +1088,7 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
         >
           <span
             className={`h-2 w-2 rounded-full ${
-              hasActiveCritical ? 'bg-rose-500' : hasActiveAny ? 'bg-amber-500' : 'bg-emerald-500'
+              hasActiveCritical ? 'bg-red-600' : hasActiveAny ? 'bg-amber-500' : 'bg-emerald-500'
             }`}
           />
           Devam Eden ({activeList.length})
@@ -936,14 +1125,14 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
             Tümü
           </button>
 
-          {tabCounts.critical > 0 && (
+          {(tabCounts.critical > 0 || onlyCritical) && (
             <button
               type="button"
               onClick={() => setOnlyCritical((v) => !v)}
               className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold transition-colors ${
                 onlyCritical
-                  ? 'bg-rose-600 text-white shadow-sm'
-                  : 'bg-rose-50 text-rose-700 ring-1 ring-rose-200/70 hover:bg-rose-100'
+                  ? 'bg-red-600 text-white shadow-sm'
+                  : 'bg-red-50 text-red-700 ring-1 ring-red-200/70 hover:bg-red-100'
               }`}
             >
               <AlertTriangle className="h-3 w-3" />
@@ -982,17 +1171,33 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
           </div>
           <p className="mt-3 text-sm font-extrabold text-emerald-950">
             {viewMode === 'active'
-              ? 'Şu An Aktif Anomali Yok'
+              ? activeList.length === 0
+                ? 'Şu An Aktif Anomali Yok'
+                : 'Bu Filtrede Aktif Olay Yok'
               : resolvedList.length === 0
                 ? 'Henüz Kapanan Olay Yok'
                 : 'Bu Filtrede Kayıt Yok'}
           </p>
           <p className="mt-1 max-w-[260px] text-xs leading-relaxed text-slate-500">
             {viewMode === 'active'
-              ? 'Londra genelinde tüm bölgeler normal seyrediyor. Olağan dışı bir durum oluştuğunda anında burada görünür.'
+              ? activeList.length === 0
+                ? 'Londra genelinde tüm bölgeler normal seyrediyor. Olağan dışı bir durum oluştuğunda anında burada görünür.'
+                : `Seçili filtre dışında devam eden ${activeList.length} aktif olay bulunuyor.`
               : 'Seçili filtreye uygun geçmiş kayıt bulunmuyor.'}
           </p>
-          {viewMode === 'active' && resolvedList.length > 0 && (
+          {viewMode === 'active' && activeList.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setDomainFilter('all')
+                setOnlyCritical(false)
+              }}
+              className="mt-3 rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-slate-700 shadow-sm ring-1 ring-slate-200 hover:bg-slate-50"
+            >
+              Filtreyi Temizle ({activeList.length} Aktif Olay)
+            </button>
+          )}
+          {viewMode === 'active' && activeList.length === 0 && resolvedList.length > 0 && (
             <button
               type="button"
               onClick={() => handleTabChange('resolved')}
@@ -1003,7 +1208,7 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
           )}
         </div>
       ) : (
-        <div className="thin-scrollbar max-h-[540px] space-y-2.5 overflow-y-auto pr-1">
+        <div ref={listRef} className="thin-scrollbar max-h-[540px] space-y-2.5 overflow-y-auto pr-1">
           {filteredAlerts.map((al) => {
             const alertKey = getAlertKey(al)
             return (

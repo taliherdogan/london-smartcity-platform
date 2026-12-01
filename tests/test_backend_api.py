@@ -80,6 +80,15 @@ def test_health_endpoint(fake_redis: _FakeAsyncRedis) -> None:
     assert body["redis"] is True
 
 
+def test_health_endpoint_returns_503_when_redis_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(backend_main, "redis_client", None)
+    resp = _request("GET", "/api/health")
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body["status"] == "degraded"
+    assert body["redis"] is False
+
+
 def test_system_telemetry_endpoint(fake_redis: _FakeAsyncRedis) -> None:
     resp = _request("GET", "/api/system")
     assert resp.status_code == 200

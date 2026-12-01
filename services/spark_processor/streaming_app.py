@@ -17,13 +17,11 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import shutil
 import signal
+import threading
 import time
-import uuid
-from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -45,6 +43,7 @@ from pyspark.sql.types import (
 
 from anomaly_engine import AnomalyEngine
 from mssql_sink import MSSQLSink
+from statistical_detector import AdaptiveAnomalyDetector
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,11 +73,12 @@ REDIS_LATEST_KEY = "smartcity:latest_state"
 REDIS_TIMESERIES_KEY = "smartcity:timeseries"
 REDIS_ALERTS_KEY = "smartcity:alerts"
 REDIS_RATE_KEY = "smartcity:control:rate"
+REDIS_SOURCES_KEY = "smartcity:api_sources"
 REDIS_INFRA_SPARK_KEY = "smartcity:infra:spark"
 REDIS_STATE_SNAPSHOT_KEY = "smartcity:spark:state"
 RESET_STATE_ON_START = os.getenv("RESET_STATE_ON_START", "false").lower() in ("1", "true", "yes")
 
-LONDON_ENERGY_SHARE = 0.14
+LONDON_ENERGY_SHARE = 0.135
 SEVERITY_ORDER = {"normal": 0, "warning": 1, "critical": 2}
 VALID_DOMAINS = {"traffic", "weather", "air_quality", "energy"}
 MAX_STATE_KEYS = 320
@@ -238,9 +238,8 @@ EVENT_SCHEMA = StructType(
     ]
 )
 
-WINDOW_HISTORY: dict[tuple[str, str], deque[float]] = defaultdict(lambda: deque(maxlen=30))
-ZSCORE_OUTLIER_STREAK: dict[tuple[str, str], tuple[int, int]] = {}
-ZSCORE_REGIME_SHIFT_STREAK = 3
+STATISTICAL_DETECTOR = AdaptiveAnomalyDetector()
+WINDOW_HISTORY = STATISTICAL_DETECTOR.window_history
 DISTRICT_ENERGY_BASE: dict[str, float] = {}
 LATEST_DISTRICTS_STATE: dict[str, dict[str, Any]] = {}
 LATEST_DOMAIN_DISTRICT_METRICS: dict[str, dict[str, dict[str, Any]]] = {
@@ -253,6 +252,15 @@ CUMULATIVE_EVENTS = 0
 CUMULATIVE_ALERTS = 0
 LAST_BATCH_WALL = time.monotonic()
 LAST_LAKE_SIZE_MB = 0.0
+
+
+def _row_field(row: Any, field: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(field, default)
+    try:
+        return row[field]
+    except (KeyError, ValueError, IndexError):
+        return default
 
 
 def _mean_entry_field(entries: list[dict[str, Any]], field: str, default: float = 0.0) -> float:
@@ -291,12 +299,18 @@ def update_city_domain_summary(
         elif domain == "air_quality":
             entry["pm2_5"] = r_item["avg_pm2_5"]
             entry["pm10"] = r_item["avg_pm10"]
+            entry["no2"] = _row_field(r_item, "avg_no2")
+            entry["ozone"] = _row_field(r_item, "avg_ozone")
         elif domain == "energy":
             entry["renewable_share_pct"] = r_item["avg_renewable_pct"]
             entry["low_carbon_pct"] = r_item["avg_low_carbon_pct"]
             entry["national_load_mw"] = r_item["avg_national_load_mw"]
             entry["london_total_mw"] = r_item["avg_london_total_mw"]
             entry["carbon_intensity_gco2"] = r_item["avg_carbon_intensity"]
+            exp_mw = _row_field(r_item, "avg_expected_load_mw")
+            if exp_mw is not None and float(exp_mw) > 0.0:
+                entry["expected_load_mw"] = float(exp_mw)
+                DISTRICT_ENERGY_BASE[did] = float(exp_mw)
         store[did] = entry
 
     if not store:
@@ -328,6 +342,8 @@ def update_city_domain_summary(
         secondary = {
             "pm2_5": round(_mean_entry_field(entries, "pm2_5"), 2),
             "pm10": round(_mean_entry_field(entries, "pm10"), 2),
+            "no2": round(_mean_entry_field(entries, "no2"), 2),
+            "ozone": round(_mean_entry_field(entries, "ozone"), 2),
         }
     elif domain == "energy":
         if batch_rows:
@@ -339,7 +355,12 @@ def update_city_domain_summary(
             nat_mw = _mean_entry_field(entries, "national_load_mw", 34500.0)
             lon_total_mw = _mean_entry_field(entries, "london_total_mw", nat_mw * LONDON_ENERGY_SHARE)
         for did_k, dmeta in districts_by_id.items():
-            DISTRICT_ENERGY_BASE[did_k] = nat_mw * LONDON_ENERGY_SHARE * float(dmeta["energy_weight"])
+            tracked = store.get(did_k)
+            tracked_exp = float(tracked.get("expected_load_mw") or 0.0) if tracked else 0.0
+            if tracked_exp > 0.0:
+                DISTRICT_ENERGY_BASE[did_k] = tracked_exp
+            elif did_k not in DISTRICT_ENERGY_BASE:
+                DISTRICT_ENERGY_BASE[did_k] = nat_mw * LONDON_ENERGY_SHARE * float(dmeta["energy_weight"])
         secondary = {
             "renewable_share_pct": round(_mean_entry_field(entries, "renewable_share_pct"), 1),
             "low_carbon_pct": round(_mean_entry_field(entries, "low_carbon_pct"), 1),
@@ -363,166 +384,332 @@ def update_city_domain_summary(
     }
 
 
-def evaluate_threshold(
+_CORRIDOR_STATUS_CACHE: dict[str, Any] = {"ts": 0.0, "statuses": {}}
+
+
+def _get_live_corridor_statuses(r: redis.Redis) -> dict[str, dict[str, Any]]:
+    """Read TfL corridor_statuses from Redis (cached 15s) to map disruptions to exact road names."""
+    now = time.monotonic()
+    if now - _CORRIDOR_STATUS_CACHE["ts"] < 15.0:
+        return _CORRIDOR_STATUS_CACHE["statuses"]
+    try:
+        raw = r.get(REDIS_SOURCES_KEY)
+        if isinstance(raw, str) and raw:
+            parsed = json.loads(raw)
+            statuses = parsed.get("traffic", {}).get("corridor_statuses")
+            if isinstance(statuses, dict):
+                _CORRIDOR_STATUS_CACHE["statuses"] = statuses
+                _CORRIDOR_STATUS_CACHE["ts"] = now
+                return statuses
+    except Exception:
+        pass
+    _CORRIDOR_STATUS_CACHE["ts"] = now
+    return _CORRIDOR_STATUS_CACHE["statuses"]
+
+
+def _get_affected_roads(
+    district_meta: dict[str, Any] | None,
+    corridor_statuses: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Return disrupted TfL road names for a borough (rank >= 2), or minor-delayed/assigned roads."""
+    assigned = [str(c).strip() for c in ((district_meta or {}).get("tfl_corridors") or []) if str(c).strip()]
+    if not assigned:
+        return []
+    disrupted = [
+        name for name in assigned
+        if int((corridor_statuses.get(name) or {}).get("rank", 0)) >= 2
+    ]
+    if disrupted:
+        return disrupted
+    minor = [
+        name for name in assigned
+        if int((corridor_statuses.get(name) or {}).get("rank", 0)) >= 1
+    ]
+    return minor if minor else assigned[:2]
+
+
+def _build_spatial_peers(
+    districts_by_id: dict[str, dict[str, Any]],
+) -> dict[str, list[float]]:
+    """Build normalized cross-borough peer distributions across all tracked London districts."""
+    peers: dict[str, list[float]] = {
+        "traffic": [],
+        "weather_temp": [],
+        "weather_wind": [],
+        "air_quality": [],
+        "energy": [],
+    }
+    for did, entry in LATEST_DOMAIN_DISTRICT_METRICS.get("traffic", {}).items():
+        val = entry.get("avg_value")
+        if val is None:
+            continue
+        ff = float((districts_by_id.get(did) or {}).get("free_flow_kmh") or 32.0)
+        peers["traffic"].append(float(val) / max(ff, 1.0))
+
+    for entry in LATEST_DOMAIN_DISTRICT_METRICS.get("weather", {}).values():
+        if entry.get("avg_value") is not None:
+            peers["weather_temp"].append(float(entry["avg_value"]))
+        if entry.get("wind_speed_ms") is not None:
+            peers["weather_wind"].append(float(entry["wind_speed_ms"]))
+
+    for entry in LATEST_DOMAIN_DISTRICT_METRICS.get("air_quality", {}).values():
+        if entry.get("avg_value") is not None:
+            peers["air_quality"].append(float(entry["avg_value"]))
+
+    for did, entry in LATEST_DOMAIN_DISTRICT_METRICS.get("energy", {}).items():
+        val = entry.get("avg_value")
+        if val is None:
+            continue
+        base_mw = float(entry.get("expected_load_mw") or DISTRICT_ENERGY_BASE.get(did) or 0.0)
+        if base_mw <= 0.0:
+            lon_total = float(entry.get("london_total_mw") or 4657.5)
+            w = float((districts_by_id.get(did) or {}).get("energy_weight") or (1.0 / 32.0))
+            base_mw = max(lon_total * w, 1.0)
+        peers["energy"].append(float(val) / max(base_mw, 1.0))
+
+    return peers
+
+
+def _format_statistical_message(
     domain: str,
-    value: float,
-    secondary: dict[str, float],
-    district_id: str,
-    district_meta: dict[str, Any] | None = None,
-) -> tuple[bool, str, str, str, float | None, str]:
-    """Layer 1: Realistic London domain thresholds grounded in live TfL, Open-Meteo & Elexon data."""
-    if domain == "traffic":
-        v = round(value, 1)
-        congestion = round(secondary.get("congestion_pct", 0.0))
-        disruptions = int(secondary.get("district_disruptions", 0))
-        free_flow = float((district_meta or {}).get("free_flow_kmh", 32.0))
-        expected_normal = round(free_flow * london_diurnal_traffic_factor(), 1)
-        ref_baseline = expected_normal if expected_normal > v + 1.0 else round(free_flow, 1)
+    metric_label: str,
+    delta_score: float,
+    method: str,
+    affected_roads: list[str] | None = None,
+    unit: str = "%",
+    comparison_phrase: str = "ilçe ortalamasına kıyasla",
+) -> str:
+    _ = method
+    if unit == "°C":
+        diff_txt = f"{abs(delta_score):.1f} °C"
+    else:
+        diff_txt = f"%{round(abs(delta_score))}"
 
-        if v < 12.0 or congestion > 82:
-            return (
-                True,
-                "critical",
-                f"Yoğun trafik sıkışıklığı (Hız: {v:.1f} km/s, Yoğunluk: %{congestion})",
-                "Hız < 12 km/s veya Yoğunluk > %82",
-                ref_baseline,
-                "low",
-            )
-        if disruptions >= 1 and v < 24.0:
-            return (
-                True,
-                "warning",
-                f"Bölgedeki {disruptions} ana yolda aksama nedeniyle trafik yavaşladı (Hız: {v:.1f} km/s)",
-                "Aktif yol aksaması + Hız < 24 km/s",
-                ref_baseline,
-                "low",
-            )
-    elif domain == "air_quality":
-        v = round(value, 1)
-        pm25 = round(secondary.get("pm2_5", 0.0), 1)
-        if v > 80.0 or pm25 > 35.0:
-            return (
-                True,
-                "critical",
-                f"Çok kötü hava kalitesi ({v:.0f} puan, İnce Toz: {pm25:.1f})",
-                "Hava Kalitesi > 80 puan veya İnce Toz > 35",
-                30.0,
-                "high",
-            )
-        if v > 60.0 or pm25 > 25.0:
-            return (
-                True,
-                "warning",
-                f"Kötü / hassas hava kalitesi ({v:.0f} puan, İnce Toz: {pm25:.1f})",
-                "Hava Kalitesi > 60 puan veya İnce Toz > 25",
-                30.0,
-                "high",
-            )
-    elif domain == "weather":
-        wind = round(secondary.get("wind_speed_ms", 0.0), 1)
-        wind_kmh = round(wind * 3.6, 1)
-        v = round(value, 1)
-        if wind > 18.0:
-            return (
-                True,
-                "critical",
-                f"Şiddetli fırtına / rüzgar uyarısı ({wind_kmh:.0f} km/s)",
-                "Rüzgar Hızı > 65 km/s",
-                21.6,
-                "high",
-            )
-        if wind > 12.5:
-            return (
-                True,
-                "warning",
-                f"Kuvvetli rüzgar uyarısı ({wind_kmh:.0f} km/s)",
-                "Rüzgar Hızı > 45 km/s",
-                21.6,
-                "high",
-            )
-        if v < 0.0 or v > 30.0:
-            return (
-                True,
-                "warning",
-                f"{'Don / buzlanma riski' if v < 0.0 else 'Yüksek sıcaklık uyarısı'} ({v:.1f} °C)",
-                "Sıcaklık < 0°C veya > 30°C",
-                12.0 if v < 0.0 else 20.0,
-                "low" if v < 0.0 else "high",
-            )
-    elif domain == "energy":
-        v = round(value)
-        base_mw = round(DISTRICT_ENERGY_BASE.get(district_id, 150.0))
-        crit_mw = round(base_mw * 1.25)
-        warn_mw = round(base_mw * 1.15)
-        if base_mw > 0 and v > crit_mw:
-            return (
-                True,
-                "critical",
-                f"Enerji yükü kritik düzeyde ({v} MW, üst sınır: {crit_mw} MW)",
-                f"Enerji Yükü > {crit_mw} MW (+%25)",
-                float(base_mw),
-                "high",
-            )
-        if base_mw > 0 and v > warn_mw:
-            return (
-                True,
-                "warning",
-                f"Enerji yükü normalin üzerinde ({v} MW)",
-                f"Enerji Yükü > {warn_mw} MW (+%15)",
-                float(base_mw),
-                "high",
-            )
-    return False, "info", "", "", None, "high"
+    if domain == "traffic" and delta_score < 0:
+        roads = [r for r in (affected_roads or []) if r]
+        prefix = f"{', '.join(roads[:2])} hattında " if roads else ""
+        return f"{prefix}{metric_label} {comparison_phrase} {diff_txt} daha yavaş"
+    if delta_score > 0:
+        return f"{metric_label} {comparison_phrase} {diff_txt} daha yüksek"
+    return f"{metric_label} {comparison_phrase} {diff_txt} daha düşük"
 
 
-def evaluate_zscore(
-    key: tuple[str, str],
-    value: float,
+def evaluate_statistical_anomaly(
     *,
+    domain: str,
+    district_id: str,
+    avg_val: float,
+    secondary: dict[str, Any],
+    district_meta: dict[str, Any] | None,
+    spatial_peers: dict[str, list[float]],
     is_injected: bool = False,
-) -> tuple[bool, float, float | None]:
-    """Layer 2: Sliding-window statistical Z-Score anomaly detection (bounded memory).
+) -> dict[str, Any] | None:
+    """Evaluate a district-domain observation via district adaptive baseline + %/unit thresholds."""
+    _ = spatial_peers
+    if domain == "traffic":
+        has_tfl_disruption = float(secondary.get("district_disruptions") or 0.0) >= 1.0
+        t_hit, _, base_t = STATISTICAL_DETECTOR.evaluate_temporal(
+            (district_id, "traffic"),
+            avg_val,
+            is_injected=is_injected,
+            freeze_baseline=has_tfl_disruption,
+            warn_rel_diff=0.20,
+            warn_abs_diff=3.0,
+            direction="low",
+        )
+        verdict: dict[str, Any] = STATISTICAL_DETECTOR.combine_signals(
+            measured_value=avg_val,
+            temporal_hit=t_hit,
+            temporal_baseline=base_t,
+            spatial_hit=False,
+            spatial_baseline=None,
+            warn_rel_diff=0.20,
+            crit_rel_diff=0.35,
+            warn_abs_diff=3.0,
+            crit_abs_diff=5.0,
+            direction="low",
+            threshold_label="%20+ yavaşlama Uyarı · %35+ Kritik",
+        )
+        comparison_phrase = "ilçe ortalamasına kıyasla"
 
-    Transient spikes (1-2 batches) and injected test anomalies do not pollute the window,
-    while sustained same-direction shifts (3+ consecutive batches) adapt the window so
-    natural regime changes (e.g. rush hour -> off-peak, weather front) never freeze the
-    baseline into permanent false-positive alerts.
-    """
-    if key not in WINDOW_HISTORY and len(WINDOW_HISTORY) >= MAX_STATE_KEYS:
-        return False, 0.0, None
-    hist = WINDOW_HISTORY[key]
-    if len(hist) < 10:
-        hist.append(value)
-        ZSCORE_OUTLIER_STREAK.pop(key, None)
-        return False, 0.0, None
+        if has_tfl_disruption:
+            free_flow = float((district_meta or {}).get("free_flow_kmh") or 0.0)
+            if free_flow > 0.0:
+                expected_speed = round(free_flow * london_diurnal_traffic_factor(), 2)
+                exp_verdict = STATISTICAL_DETECTOR.combine_signals(
+                    measured_value=avg_val,
+                    temporal_hit=True,
+                    temporal_baseline=expected_speed,
+                    spatial_hit=False,
+                    spatial_baseline=None,
+                    warn_rel_diff=0.20,
+                    crit_rel_diff=0.35,
+                    warn_abs_diff=3.0,
+                    crit_abs_diff=5.0,
+                    direction="low",
+                    threshold_label="%20+ yavaşlama Uyarı · %35+ Kritik",
+                )
+                if exp_verdict["is_anomaly"] and (
+                    not verdict["is_anomaly"]
+                    or abs(float(exp_verdict["z_score"])) > abs(float(verdict["z_score"]))
+                ):
+                    verdict = {
+                        **exp_verdict,
+                        "method": "TfL Yol Gecikmesi + Saatlik Akış (% Fark)",
+                        "baseline_label": "Saatlik Normal Akış",
+                    }
+                    comparison_phrase = "saatlik normal akışa kıyasla"
 
-    mean = sum(hist) / len(hist)
-    variance = sum((x - mean) ** 2 for x in hist) / len(hist)
-    std = math.sqrt(variance)
-    eps = max(abs(mean) * 0.04, 1.0)
-    z = (value - mean) / max(std, eps)
+        if not verdict["is_anomaly"]:
+            return None
+        roads = list(secondary.get("affected_roads") or [])
+        return {
+            **verdict,
+            "metric_label": "Ortalama Hız",
+            "unit": "km/s",
+            "value": round(avg_val, 1),
+            "message": _format_statistical_message(
+                "traffic",
+                "Ortalama Hız",
+                float(verdict["z_score"]),
+                str(verdict["method"]),
+                roads,
+                comparison_phrase=comparison_phrase,
+            ),
+        }
 
-    if abs(z) <= 3.2:
-        hist.append(value)
-        ZSCORE_OUTLIER_STREAK.pop(key, None)
-        return False, round(z, 2), round(mean, 2)
+    if domain == "air_quality":
+        t_hit, _, base_t = STATISTICAL_DETECTOR.evaluate_temporal(
+            (district_id, "air_quality"),
+            avg_val,
+            is_injected=is_injected,
+            warn_rel_diff=0.25,
+            warn_abs_diff=10.0,
+            direction="high",
+        )
+        verdict = STATISTICAL_DETECTOR.combine_signals(
+            measured_value=avg_val,
+            temporal_hit=t_hit,
+            temporal_baseline=base_t,
+            spatial_hit=False,
+            spatial_baseline=None,
+            warn_rel_diff=0.25,
+            crit_rel_diff=0.50,
+            warn_abs_diff=10.0,
+            crit_abs_diff=20.0,
+            direction="high",
+            threshold_label="%25+ (+10 puan) Uyarı · %50+ (+20 puan) Kritik",
+        )
+        if not verdict["is_anomaly"]:
+            return None
+        return {
+            **verdict,
+            "metric_label": "Hava Kalitesi",
+            "unit": "puan",
+            "value": round(avg_val, 1),
+            "message": _format_statistical_message("air_quality", "Hava Kalitesi", verdict["z_score"], verdict["method"]),
+        }
 
-    if not is_injected:
-        sign = 1 if z > 0 else -1
-        prev_sign, prev_count = ZSCORE_OUTLIER_STREAK.get(key, (0, 0))
-        streak = (prev_count + 1) if prev_sign == sign else 1
-        if streak >= ZSCORE_REGIME_SHIFT_STREAK:
-            # Sustained real-world regime shift: adapt baseline instead of freezing forever
-            hist.append(value)
-            if streak >= ZSCORE_REGIME_SHIFT_STREAK + 2:
-                # Re-anchor quickly once the new steady state is confirmed
-                hist.clear()
-                hist.append(value)
-                ZSCORE_OUTLIER_STREAK.pop(key, None)
-                return False, round(z, 2), round(mean, 2)
-        ZSCORE_OUTLIER_STREAK[key] = (sign, streak)
+    if domain == "weather":
+        avg_wind = float(secondary.get("wind_speed_ms") or 0.0)
+        avg_wind_kmh = avg_wind * 3.6
+        wt_hit, _, wt_bt = STATISTICAL_DETECTOR.evaluate_temporal(
+            (district_id, "weather"),
+            avg_val,
+            is_injected=is_injected,
+            warn_rel_diff=0.0,
+            warn_abs_diff=3.0,
+            direction="both",
+        )
+        temp_verdict = STATISTICAL_DETECTOR.combine_signals(
+            measured_value=avg_val,
+            temporal_hit=wt_hit,
+            temporal_baseline=wt_bt,
+            spatial_hit=False,
+            spatial_baseline=None,
+            warn_rel_diff=0.0,
+            crit_rel_diff=0.0,
+            warn_abs_diff=3.0,
+            crit_abs_diff=5.5,
+            direction="both",
+            threshold_label="±3.0 °C Uyarı · ±5.5 °C Kritik",
+            score_mode="abs",
+        )
 
-    return True, round(z, 2), round(mean, 2)
+        wind_t_hit, _, wind_bt = STATISTICAL_DETECTOR.evaluate_temporal(
+            (district_id, "weather_wind"),
+            avg_wind,
+            is_injected=is_injected,
+            warn_rel_diff=0.35,
+            warn_abs_diff=10.0 / 3.6,
+            direction="high",
+        )
+        wind_verdict = STATISTICAL_DETECTOR.combine_signals(
+            measured_value=avg_wind_kmh,
+            temporal_hit=wind_t_hit,
+            temporal_baseline=(round(wind_bt * 3.6, 1) if wind_bt is not None else None),
+            spatial_hit=False,
+            spatial_baseline=None,
+            warn_rel_diff=0.35,
+            crit_rel_diff=0.65,
+            warn_abs_diff=10.0,
+            crit_abs_diff=20.0,
+            direction="high",
+            threshold_label="%35+ (+10 km/s) Uyarı · %65+ (+20 km/s) Kritik",
+        )
+
+        candidates = []
+        if temp_verdict["is_anomaly"]:
+            candidates.append(("Sıcaklık", "°C", round(avg_val, 1), temp_verdict))
+        if wind_verdict["is_anomaly"]:
+            candidates.append(("Rüzgar Hızı", "km/s", round(avg_wind_kmh, 1), wind_verdict))
+        if not candidates:
+            return None
+
+        metric_label, unit, measured, chosen = max(
+            candidates,
+            key=lambda c: (1 if c[3]["severity"] == "critical" else 0, abs(float(c[3]["z_score"]))),
+        )
+        return {
+            **chosen,
+            "metric_label": metric_label,
+            "unit": unit,
+            "value": measured,
+            "message": _format_statistical_message(
+                "weather", metric_label, chosen["z_score"], chosen["method"], unit=("°C" if unit == "°C" else "%")
+            ),
+        }
+
+    if domain == "energy":
+        t_hit, _, base_t = STATISTICAL_DETECTOR.evaluate_temporal(
+            (district_id, "energy"),
+            avg_val,
+            is_injected=is_injected,
+            warn_rel_diff=0.15,
+            direction="both",
+        )
+        verdict = STATISTICAL_DETECTOR.combine_signals(
+            measured_value=avg_val,
+            temporal_hit=t_hit,
+            temporal_baseline=base_t,
+            spatial_hit=False,
+            spatial_baseline=None,
+            warn_rel_diff=0.15,
+            crit_rel_diff=0.30,
+            direction="both",
+            threshold_label="±%15+ fark Uyarı · ±%30+ Kritik",
+        )
+        if not verdict["is_anomaly"]:
+            return None
+        return {
+            **verdict,
+            "metric_label": "Enerji Yükü",
+            "unit": "MW",
+            "value": round(avg_val),
+            "message": _format_statistical_message("energy", "Enerji Yükü", verdict["z_score"], verdict["method"]),
+        }
+
+    return None
 
 
 def create_redis_client() -> redis.Redis:
@@ -613,15 +800,7 @@ def main() -> None:
     mssql_ready = mssql_sink.ensure_schema()
 
     def _apply_saved_window_history(saved_hist: Any) -> None:
-        if isinstance(saved_hist, dict):
-            for composite_key, vals in saved_hist.items():
-                if "|" in composite_key and isinstance(vals, list) and len(WINDOW_HISTORY) < MAX_STATE_KEYS:
-                    did_k, dom_k = composite_key.split("|", 1)
-                    if did_k not in districts_by_id:
-                        continue
-                    WINDOW_HISTORY[(did_k, dom_k)] = deque(
-                        (float(v) for v in vals[-30:]), maxlen=30
-                    )
+        STATISTICAL_DETECTOR.restore_windows(saved_hist, valid_districts=set(districts_by_id.keys()))
 
     try:
         if RESET_STATE_ON_START:
@@ -665,7 +844,7 @@ def main() -> None:
                     if r.llen(REDIS_ALERTS_KEY) == 0 and db_state.get("recent_alerts"):
                         for al in reversed(db_state["recent_alerts"]):
                             pipe_restore.lpush(REDIS_ALERTS_KEY, json.dumps(al))
-                        pipe_restore.ltrim(REDIS_ALERTS_KEY, 0, 39)
+                        pipe_restore.ltrim(REDIS_ALERTS_KEY, 0, 29)
                     if r.llen(REDIS_TIMESERIES_KEY) == 0 and db_state.get("timeseries"):
                         for pt in db_state["timeseries"][-60:]:
                             pipe_restore.rpush(REDIS_TIMESERIES_KEY, json.dumps(pt))
@@ -753,10 +932,13 @@ def main() -> None:
                     F.avg(F.col("secondary_metrics")["wind_speed_ms"]).alias("avg_wind_speed_ms"),
                     F.avg(F.col("secondary_metrics")["pm2_5"]).alias("avg_pm2_5"),
                     F.avg(F.col("secondary_metrics")["pm10"]).alias("avg_pm10"),
+                    F.avg(F.col("secondary_metrics")["no2"]).alias("avg_no2"),
+                    F.avg(F.col("secondary_metrics")["ozone"]).alias("avg_ozone"),
                     F.avg(F.col("secondary_metrics")["renewable_share_pct"]).alias("avg_renewable_pct"),
                     F.avg(F.col("secondary_metrics")["low_carbon_pct"]).alias("avg_low_carbon_pct"),
                     F.avg(F.col("secondary_metrics")["national_load_mw"]).alias("avg_national_load_mw"),
                     F.avg(F.col("secondary_metrics")["london_total_mw"]).alias("avg_london_total_mw"),
+                    F.avg(F.col("secondary_metrics")["expected_load_mw"]).alias("avg_expected_load_mw"),
                     F.avg(F.col("secondary_metrics")["carbon_intensity_gco2"]).alias("avg_carbon_intensity"),
                     F.max(F.col("is_injected_anomaly").cast("int")).alias("has_injected"),
                 )
@@ -834,6 +1016,8 @@ def main() -> None:
             raw_hits: list[dict[str, Any]] = []
             observed_keys: set[tuple[str, str]] = set()
             ts_iso = datetime.now(timezone.utc).isoformat()
+            live_corridor_statuses = _get_live_corridor_statuses(r)
+            spatial_peers = _build_spatial_peers(districts_by_id)
 
             for row in district_rows:
                 did = row["district_id"]
@@ -870,79 +1054,40 @@ def main() -> None:
 
                 avg_wind = float(row["avg_wind_speed_ms"] or 0.0)
                 is_injected = bool(row["has_injected"])
+                affected_roads = (
+                    _get_affected_roads(dmeta_row, live_corridor_statuses)
+                    if dom == "traffic"
+                    else []
+                )
+                avg_expected_mw = float(_row_field(row, "avg_expected_load_mw") or 0.0)
+                avg_london_mw = float(_row_field(row, "avg_london_total_mw") or 0.0)
+                if dom == "energy" and avg_expected_mw > 0.0:
+                    DISTRICT_ENERGY_BASE[did] = avg_expected_mw
                 sec_check = {
                     "congestion_pct": float(row["avg_congestion_pct"] or 0.0),
                     "district_disruptions": float(row["district_disruptions"] or 0.0),
+                    "affected_roads": affected_roads,
                     "pm2_5": float(row["avg_pm2_5"] or 0.0),
+                    "pm10": float(row["avg_pm10"] or 0.0),
+                    "no2": float(row["avg_no2"] or 0.0),
+                    "ozone": float(row["avg_ozone"] or 0.0),
                     "wind_speed_ms": avg_wind,
+                    "expected_load_mw": avg_expected_mw,
+                    "london_total_mw": avg_london_mw,
                 }
 
-                wind_z_hit, wind_z_val, wind_baseline = (
-                    evaluate_zscore((did, "weather_wind"), avg_wind, is_injected=is_injected)
-                    if dom == "weather"
-                    else (False, 0.0, None)
+                stat_hit = evaluate_statistical_anomaly(
+                    domain=dom,
+                    district_id=did,
+                    avg_val=avg_val,
+                    secondary=sec_check,
+                    district_meta=dmeta_row,
+                    spatial_peers=spatial_peers,
+                    is_injected=is_injected,
                 )
 
-                thresh_hit, severity, thresh_reason, thresh_label, ref_baseline, direction = evaluate_threshold(
-                    dom, avg_val, sec_check, did, districts_by_id.get(did)
-                )
-                is_wind_event = dom == "weather" and avg_wind > 12.5
-                if is_wind_event:
-                    z_hit, z_val, baseline_mean = wind_z_hit, wind_z_val, wind_baseline
-                else:
-                    z_hit, z_val, baseline_mean = evaluate_zscore((did, dom), avg_val, is_injected=is_injected)
-
-                if thresh_hit or z_hit:
-                    if dom == "traffic":
-                        metric_label, unit = "Ortalama Hız", "km/s"
-                    elif dom == "air_quality":
-                        metric_label, unit = "Hava Kalitesi", "puan"
-                    elif dom == "energy":
-                        metric_label, unit = "Enerji Yükü", "MW"
-                    elif is_wind_event:
-                        metric_label, unit = "Rüzgar Hızı", "km/s"
-                    else:
-                        metric_label, unit = "Sıcaklık", "°C"
-
-                    raw_measured = (avg_wind * 3.6) if is_wind_event else avg_val
-                    measured_val = round(raw_measured) if dom == "energy" else round(raw_measured, 1)
-                    scaled_baseline_mean = (
-                        (baseline_mean * 3.6)
-                        if (is_wind_event and baseline_mean is not None)
-                        else baseline_mean
-                    )
-
-                    if thresh_hit and z_hit:
-                        method = "Hibrit (Eşik + Z-Score)"
-                        chosen_baseline = ref_baseline if ref_baseline is not None else scaled_baseline_mean
-                        baseline_label = "Normal Değer"
-                    elif thresh_hit:
-                        method = "Eşik Kuralı"
-                        chosen_baseline = ref_baseline if ref_baseline is not None else scaled_baseline_mean
-                        baseline_label = "Normal Değer"
-                    else:
-                        method = "Z-Score Sapması"
-                        severity = "warning"
-                        direction = "high" if z_val > 0 else "low"
-                        dir_text = "üzerine çıktı" if z_val > 0 else "altına düştü"
-                        chosen_baseline = round(scaled_baseline_mean, 1) if scaled_baseline_mean is not None else None
-                        baseline_label = "Son 1 Dakika Ortalaması"
-                        val_fmt = f"{measured_val:.0f}" if dom in ("air_quality", "energy") else f"{measured_val:.1f}"
-                        if chosen_baseline is not None:
-                            base_fmt = (
-                                f"{chosen_baseline:.0f}"
-                                if dom in ("air_quality", "energy")
-                                else f"{chosen_baseline:.1f}"
-                            )
-                            base_str = f" (Ortalama: {base_fmt} {unit})"
-                        else:
-                            base_str = ""
-                        thresh_reason = (
-                            f"{metric_label} son 1 dakikalık ortalamanın {dir_text}: "
-                            f"{val_fmt} {unit}{base_str}"
-                        )
-                        thresh_label = "İstatistiksel sınır: |z| > 3.2"
-
+                if stat_hit is not None:
+                    severity = str(stat_hit["severity"])
                     districts_map[did]["domain_statuses"][dom] = severity
                     prev_sev = districts_map[did]["status"]
                     if SEVERITY_ORDER.get(severity, 0) > SEVERITY_ORDER.get(prev_sev, 0):
@@ -953,18 +1098,19 @@ def main() -> None:
                             "district_id": did,
                             "district_name": dname,
                             "domain": dom,
-                            "metric_label": metric_label,
-                            "unit": unit,
+                            "metric_label": stat_hit["metric_label"],
+                            "unit": stat_hit["unit"],
                             "severity": severity,
-                            "method": method,
-                            "z_score": z_val,
-                            "value": measured_val,
-                            "baseline_value": chosen_baseline,
-                            "baseline_label": baseline_label,
-                            "direction": direction,
-                            "threshold_label": thresh_label,
-                            "message": thresh_reason,
-                            "injected": bool(row["has_injected"]),
+                            "method": stat_hit["method"],
+                            "z_score": stat_hit["z_score"],
+                            "value": stat_hit["value"],
+                            "baseline_value": stat_hit["baseline_value"],
+                            "baseline_label": stat_hit["baseline_label"],
+                            "direction": stat_hit["direction"],
+                            "threshold_label": stat_hit["threshold_label"],
+                            "message": stat_hit["message"],
+                            "affected_roads": affected_roads,
+                            "injected": is_injected,
                         }
                     )
 
@@ -1042,7 +1188,7 @@ def main() -> None:
                 pipe.delete(REDIS_ALERTS_KEY)
                 for al in feed_alerts:
                     pipe.rpush(REDIS_ALERTS_KEY, json.dumps(al))
-                pipe.ltrim(REDIS_ALERTS_KEY, 0, 39)
+                pipe.ltrim(REDIS_ALERTS_KEY, 0, 29)
 
                 pipe.set(
                     REDIS_INFRA_SPARK_KEY,
@@ -1143,6 +1289,10 @@ def main() -> None:
             except Exception as exc:
                 logger.warning("Non-fatal Redis sink error on batch #%d: %s", batch_id, exc)
 
+            # Touch liveness heartbeat immediately after the real-time hot path completes
+            # so a slow or unreachable MSSQL server cannot trip the Spark Docker healthcheck.
+            _touch_health()
+
             # Persistent Relational Store: MSSQL (isolated from hot path)
             if mssql_sink.is_available() and (batch_id % MSSQL_WRITE_EVERY_N_BATCHES == 0 or new_alerts):
                 try:
@@ -1206,19 +1356,13 @@ def main() -> None:
         LAKE_MAX_SIZE_MB,
     )
 
-    shutdown_requested = False
-    query_ref: list[Any] = [None]
+    shutdown_event = threading.Event()
+    shutdown_signum: list[int] = [0]
 
     def _shutdown(signum: int, _frame: Any) -> None:
-        nonlocal shutdown_requested
-        shutdown_requested = True
-        logger.info("Received signal %s; stopping Spark streaming query gracefully...", signum)
-        q = query_ref[0]
-        if q is not None:
-            try:
-                q.stop()
-            except Exception:
-                pass
+        # Strictly async-signal-safe: never log or invoke blocking Py4J RPC inside a signal handler
+        shutdown_signum[0] = signum
+        shutdown_event.set()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
@@ -1227,11 +1371,21 @@ def main() -> None:
         for attempt in range(2):
             try:
                 query = start_query()
-                query_ref[0] = query
-                query.awaitTermination()
+                while query.isActive:
+                    if shutdown_event.is_set():
+                        logger.info(
+                            "Received signal %s; stopping Spark streaming query gracefully...",
+                            shutdown_signum[0],
+                        )
+                        try:
+                            query.stop()
+                        except Exception:
+                            pass
+                        break
+                    query.awaitTermination(timeout=1)
                 break
             except Exception as exc:
-                if shutdown_requested:
+                if shutdown_event.is_set():
                     break
                 err_text = str(exc)
                 is_corrupt_ckpt = any(

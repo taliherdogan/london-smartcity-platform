@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py history_service.py mssql_reader.py backfill_service.py ./
+COPY main.py energy_model.py history_service.py mssql_reader.py backfill_service.py ./
 
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8000

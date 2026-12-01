@@ -7,12 +7,22 @@
     "lat": 51.4975,
     "lon": -0.1357,
     "population_density": 10500,
-    "tfl_corridors": ["Inner Ring", "Western Cross Route", "City Route"],
+    "tfl_corridors": [
+      "Inner Ring",
+      "Western Cross Route",
+      "City Route"
+    ],
     "free_flow_kmh": 26.0,
     "traffic_speed_factor": 0.76,
     "aqi_factor": 1.05,
-    "energy_weight": 0.06,
-    "temp_offset_c": 0.4
+    "energy_weight": 0.0848,
+    "temp_offset_c": 0.4,
+    "annual_energy_gwh": 3250,
+    "energy_profile": {
+      "domestic_share": 0.16,
+      "commercial_share": 0.78,
+      "baseload_share": 0.06
+    }
   },
   {
     "district_id": "tower_hamlets",
@@ -22,27 +32,47 @@
     "lat": 51.5099,
     "lon": -0.0059,
     "population_density": 15700,
-    "tfl_corridors": ["A13", "Blackwall Tunnel", "A12"],
+    "tfl_corridors": [
+      "A13",
+      "Blackwall Tunnel",
+      "A12"
+    ],
     "free_flow_kmh": 34.0,
-    "traffic_speed_factor": 1.00,
+    "traffic_speed_factor": 1.0,
     "aqi_factor": 1.03,
-    "energy_weight": 0.05,
-    "temp_offset_c": 0.3
+    "energy_weight": 0.0622,
+    "temp_offset_c": 0.3,
+    "annual_energy_gwh": 2380,
+    "energy_profile": {
+      "domestic_share": 0.19,
+      "commercial_share": 0.59,
+      "baseload_share": 0.22
+    }
   },
   {
     "district_id": "camden",
     "short_code": "CAM",
     "district_name": "Camden",
     "zone_type": "dense_residential",
-    "lat": 51.5390,
+    "lat": 51.539,
     "lon": -0.1426,
     "population_density": 10200,
-    "tfl_corridors": ["A41", "Inner Ring", "Farringdon Cross Route"],
+    "tfl_corridors": [
+      "A41",
+      "Inner Ring",
+      "Farringdon Cross Route"
+    ],
     "free_flow_kmh": 30.0,
     "traffic_speed_factor": 0.88,
     "aqi_factor": 1.02,
-    "energy_weight": 0.05,
-    "temp_offset_c": 0.2
+    "energy_weight": 0.0434,
+    "temp_offset_c": 0.2,
+    "annual_energy_gwh": 1660,
+    "energy_profile": {
+      "domestic_share": 0.28,
+      "commercial_share": 0.64,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "kensington",
@@ -52,12 +82,21 @@
     "lat": 51.4991,
     "lon": -0.1938,
     "population_density": 12200,
-    "tfl_corridors": ["A4", "Western Cross Route"],
+    "tfl_corridors": [
+      "A4",
+      "Western Cross Route"
+    ],
     "free_flow_kmh": 31.0,
     "traffic_speed_factor": 0.91,
     "aqi_factor": 1.02,
-    "energy_weight": 0.04,
-    "temp_offset_c": 0.2
+    "energy_weight": 0.0316,
+    "temp_offset_c": 0.2,
+    "annual_energy_gwh": 1210,
+    "energy_profile": {
+      "domestic_share": 0.38,
+      "commercial_share": 0.54,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "islington",
@@ -67,12 +106,22 @@
     "lat": 51.5416,
     "lon": -0.1022,
     "population_density": 14600,
-    "tfl_corridors": ["A1", "City Route", "Farringdon Cross Route"],
+    "tfl_corridors": [
+      "A1",
+      "City Route",
+      "Farringdon Cross Route"
+    ],
     "free_flow_kmh": 28.0,
     "traffic_speed_factor": 0.82,
     "aqi_factor": 1.04,
-    "energy_weight": 0.04,
-    "temp_offset_c": 0.3
+    "energy_weight": 0.0329,
+    "temp_offset_c": 0.3,
+    "annual_energy_gwh": 1260,
+    "energy_profile": {
+      "domestic_share": 0.32,
+      "commercial_share": 0.58,
+      "baseload_share": 0.1
+    }
   },
   {
     "district_id": "southwark",
@@ -82,12 +131,22 @@
     "lat": 51.4934,
     "lon": -0.0954,
     "population_density": 10700,
-    "tfl_corridors": ["A2", "Southern River Route", "Inner Ring"],
+    "tfl_corridors": [
+      "A2",
+      "Southern River Route",
+      "Inner Ring"
+    ],
     "free_flow_kmh": 29.0,
     "traffic_speed_factor": 0.85,
     "aqi_factor": 1.04,
-    "energy_weight": 0.04,
-    "temp_offset_c": 0.2
+    "energy_weight": 0.036,
+    "temp_offset_c": 0.2,
+    "annual_energy_gwh": 1380,
+    "energy_profile": {
+      "domestic_share": 0.32,
+      "commercial_share": 0.58,
+      "baseload_share": 0.1
+    }
   },
   {
     "district_id": "lambeth",
@@ -97,12 +156,22 @@
     "lat": 51.4607,
     "lon": -0.1163,
     "population_density": 11800,
-    "tfl_corridors": ["A23", "South Circular (A205)", "Southern River Route"],
+    "tfl_corridors": [
+      "A23",
+      "South Circular (A205)",
+      "Southern River Route"
+    ],
     "free_flow_kmh": 31.0,
     "traffic_speed_factor": 0.91,
     "aqi_factor": 1.02,
-    "energy_weight": 0.04,
-    "temp_offset_c": 0.1
+    "energy_weight": 0.0303,
+    "temp_offset_c": 0.1,
+    "annual_energy_gwh": 1160,
+    "energy_profile": {
+      "domestic_share": 0.44,
+      "commercial_share": 0.48,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "newham",
@@ -112,12 +181,22 @@
     "lat": 51.5416,
     "lon": 0.0033,
     "population_density": 9700,
-    "tfl_corridors": ["A12", "A13", "North Circular (A406)"],
+    "tfl_corridors": [
+      "A12",
+      "A13",
+      "North Circular (A406)"
+    ],
     "free_flow_kmh": 36.0,
     "traffic_speed_factor": 1.06,
     "aqi_factor": 1.01,
-    "energy_weight": 0.04,
-    "temp_offset_c": 0.0
+    "energy_weight": 0.0371,
+    "temp_offset_c": 0.0,
+    "annual_energy_gwh": 1420,
+    "energy_profile": {
+      "domestic_share": 0.31,
+      "commercial_share": 0.45,
+      "baseload_share": 0.24
+    }
   },
   {
     "district_id": "croydon",
@@ -127,27 +206,47 @@
     "lat": 51.3762,
     "lon": -0.0982,
     "population_density": 4500,
-    "tfl_corridors": ["A23", "A24", "South Circular (A205)"],
+    "tfl_corridors": [
+      "A23",
+      "A24",
+      "South Circular (A205)"
+    ],
     "free_flow_kmh": 39.0,
     "traffic_speed_factor": 1.15,
     "aqi_factor": 0.96,
-    "energy_weight": 0.04,
-    "temp_offset_c": -0.2
+    "energy_weight": 0.0337,
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 1290,
+    "energy_profile": {
+      "domestic_share": 0.52,
+      "commercial_share": 0.39,
+      "baseload_share": 0.09
+    }
   },
   {
     "district_id": "hackney",
     "short_code": "HAC",
     "district_name": "Hackney",
     "zone_type": "creative_east",
-    "lat": 51.5450,
+    "lat": 51.545,
     "lon": -0.0553,
     "population_density": 13600,
-    "tfl_corridors": ["A10", "Bishopsgate Cross Route", "A12"],
+    "tfl_corridors": [
+      "A10",
+      "Bishopsgate Cross Route",
+      "A12"
+    ],
     "free_flow_kmh": 32.0,
     "traffic_speed_factor": 0.94,
     "aqi_factor": 1.01,
-    "energy_weight": 0.03,
-    "temp_offset_c": 0.1
+    "energy_weight": 0.0253,
+    "temp_offset_c": 0.1,
+    "annual_energy_gwh": 970,
+    "energy_profile": {
+      "domestic_share": 0.44,
+      "commercial_share": 0.47,
+      "baseload_share": 0.09
+    }
   },
   {
     "district_id": "greenwich",
@@ -157,12 +256,22 @@
     "lat": 51.4826,
     "lon": 0.0077,
     "population_density": 6100,
-    "tfl_corridors": ["A2", "Blackwall Tunnel", "Silvertown Tunnel"],
+    "tfl_corridors": [
+      "A2",
+      "Blackwall Tunnel",
+      "Silvertown Tunnel"
+    ],
     "free_flow_kmh": 37.0,
     "traffic_speed_factor": 1.09,
-    "aqi_factor": 1.00,
-    "energy_weight": 0.03,
-    "temp_offset_c": 0.1
+    "aqi_factor": 1.0,
+    "energy_weight": 0.0266,
+    "temp_offset_c": 0.1,
+    "annual_energy_gwh": 1020,
+    "energy_profile": {
+      "domestic_share": 0.45,
+      "commercial_share": 0.38,
+      "baseload_share": 0.17
+    }
   },
   {
     "district_id": "hammersmith",
@@ -172,12 +281,22 @@
     "lat": 51.4927,
     "lon": -0.2339,
     "population_density": 11200,
-    "tfl_corridors": ["A4", "A40", "Western Cross Route"],
+    "tfl_corridors": [
+      "A4",
+      "A40",
+      "Western Cross Route"
+    ],
     "free_flow_kmh": 33.0,
     "traffic_speed_factor": 0.97,
     "aqi_factor": 1.02,
-    "energy_weight": 0.03,
-    "temp_offset_c": 0.2
+    "energy_weight": 0.0272,
+    "temp_offset_c": 0.2,
+    "annual_energy_gwh": 1040,
+    "energy_profile": {
+      "domestic_share": 0.36,
+      "commercial_share": 0.54,
+      "baseload_share": 0.1
+    }
   },
   {
     "district_id": "wandsworth",
@@ -185,14 +304,24 @@
     "district_name": "Wandsworth",
     "zone_type": "southwest_river",
     "lat": 51.4571,
-    "lon": -0.1910,
+    "lon": -0.191,
     "population_density": 9600,
-    "tfl_corridors": ["A3", "South Circular (A205)", "A24"],
+    "tfl_corridors": [
+      "A3",
+      "South Circular (A205)",
+      "A24"
+    ],
     "free_flow_kmh": 35.0,
     "traffic_speed_factor": 1.03,
-    "aqi_factor": 1.00,
-    "energy_weight": 0.03,
-    "temp_offset_c": 0.1
+    "aqi_factor": 1.0,
+    "energy_weight": 0.0306,
+    "temp_offset_c": 0.1,
+    "annual_energy_gwh": 1170,
+    "energy_profile": {
+      "domestic_share": 0.52,
+      "commercial_share": 0.4,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "barnet",
@@ -202,27 +331,47 @@
     "lat": 51.6252,
     "lon": -0.1517,
     "population_density": 4500,
-    "tfl_corridors": ["A1", "A41", "North Circular (A406)"],
+    "tfl_corridors": [
+      "A1",
+      "A41",
+      "North Circular (A406)"
+    ],
     "free_flow_kmh": 40.0,
     "traffic_speed_factor": 1.18,
     "aqi_factor": 0.97,
-    "energy_weight": 0.03,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0332,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 1270,
+    "energy_profile": {
+      "domestic_share": 0.58,
+      "commercial_share": 0.34,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "ealing",
     "short_code": "EAL",
     "district_name": "Ealing",
     "zone_type": "airport_corridor",
-    "lat": 51.5130,
+    "lat": 51.513,
     "lon": -0.3089,
     "population_density": 6600,
-    "tfl_corridors": ["A40", "A4", "North Circular (A406)"],
+    "tfl_corridors": [
+      "A40",
+      "A4",
+      "North Circular (A406)"
+    ],
     "free_flow_kmh": 42.0,
     "traffic_speed_factor": 1.24,
     "aqi_factor": 0.99,
-    "energy_weight": 0.03,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0326,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 1250,
+    "energy_profile": {
+      "domestic_share": 0.44,
+      "commercial_share": 0.36,
+      "baseload_share": 0.2
+    }
   },
   {
     "district_id": "hounslow",
@@ -230,14 +379,24 @@
     "district_name": "Hounslow",
     "zone_type": "heathrow_gateway",
     "lat": 51.4746,
-    "lon": -0.3680,
+    "lon": -0.368,
     "population_density": 5100,
-    "tfl_corridors": ["A4", "A316", "North Circular (A406)"],
+    "tfl_corridors": [
+      "A4",
+      "A316",
+      "North Circular (A406)"
+    ],
     "free_flow_kmh": 44.0,
     "traffic_speed_factor": 1.29,
     "aqi_factor": 1.01,
-    "energy_weight": 0.03,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0311,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 1190,
+    "energy_profile": {
+      "domestic_share": 0.36,
+      "commercial_share": 0.4,
+      "baseload_share": 0.24
+    }
   },
   {
     "district_id": "brent",
@@ -247,12 +406,22 @@
     "lat": 51.5588,
     "lon": -0.2817,
     "population_density": 7800,
-    "tfl_corridors": ["North Circular (A406)", "A40", "A41"],
+    "tfl_corridors": [
+      "North Circular (A406)",
+      "A40",
+      "A41"
+    ],
     "free_flow_kmh": 38.0,
     "traffic_speed_factor": 1.12,
-    "aqi_factor": 1.00,
-    "energy_weight": 0.03,
-    "temp_offset_c": 0.0
+    "aqi_factor": 1.0,
+    "energy_weight": 0.0316,
+    "temp_offset_c": 0.0,
+    "annual_energy_gwh": 1210,
+    "energy_profile": {
+      "domestic_share": 0.45,
+      "commercial_share": 0.37,
+      "baseload_share": 0.18
+    }
   },
   {
     "district_id": "enfield",
@@ -262,12 +431,21 @@
     "lat": 51.6523,
     "lon": -0.0808,
     "population_density": 4100,
-    "tfl_corridors": ["A10", "North Circular (A406)"],
+    "tfl_corridors": [
+      "A10",
+      "North Circular (A406)"
+    ],
     "free_flow_kmh": 41.0,
     "traffic_speed_factor": 1.21,
     "aqi_factor": 0.96,
-    "energy_weight": 0.03,
-    "temp_offset_c": -0.2
+    "energy_weight": 0.0295,
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 1130,
+    "energy_profile": {
+      "domestic_share": 0.48,
+      "commercial_share": 0.32,
+      "baseload_share": 0.2
+    }
   },
   {
     "district_id": "hillingdon",
@@ -275,14 +453,23 @@
     "district_name": "Hillingdon",
     "zone_type": "far_west_aviation",
     "lat": 51.5441,
-    "lon": -0.4760,
+    "lon": -0.476,
     "population_density": 2700,
-    "tfl_corridors": ["A40", "A4"],
+    "tfl_corridors": [
+      "A40",
+      "A4"
+    ],
     "free_flow_kmh": 45.0,
     "traffic_speed_factor": 1.32,
     "aqi_factor": 0.97,
-    "energy_weight": 0.03,
-    "temp_offset_c": -0.2
+    "energy_weight": 0.0538,
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 2060,
+    "energy_profile": {
+      "domestic_share": 0.22,
+      "commercial_share": 0.34,
+      "baseload_share": 0.44
+    }
   },
   {
     "district_id": "bromley",
@@ -292,12 +479,21 @@
     "lat": 51.4039,
     "lon": 0.0198,
     "population_density": 2200,
-    "tfl_corridors": ["A21", "A20"],
+    "tfl_corridors": [
+      "A21",
+      "A20"
+    ],
     "free_flow_kmh": 41.0,
     "traffic_speed_factor": 1.21,
     "aqi_factor": 0.94,
-    "energy_weight": 0.03,
-    "temp_offset_c": -0.2
+    "energy_weight": 0.0293,
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 1120,
+    "energy_profile": {
+      "domestic_share": 0.62,
+      "commercial_share": 0.31,
+      "baseload_share": 0.07
+    }
   },
   {
     "district_id": "lewisham",
@@ -307,12 +503,22 @@
     "lat": 51.4615,
     "lon": -0.0169,
     "population_density": 8600,
-    "tfl_corridors": ["A2", "A20", "South Circular (A205)"],
+    "tfl_corridors": [
+      "A2",
+      "A20",
+      "South Circular (A205)"
+    ],
     "free_flow_kmh": 34.0,
-    "traffic_speed_factor": 1.00,
-    "aqi_factor": 1.00,
-    "energy_weight": 0.03,
-    "temp_offset_c": 0.0
+    "traffic_speed_factor": 1.0,
+    "aqi_factor": 1.0,
+    "energy_weight": 0.0238,
+    "temp_offset_c": 0.0,
+    "annual_energy_gwh": 910,
+    "energy_profile": {
+      "domestic_share": 0.58,
+      "commercial_share": 0.34,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "haringey",
@@ -320,29 +526,49 @@
     "district_name": "Haringey",
     "zone_type": "inner_north",
     "lat": 51.5906,
-    "lon": -0.1110,
+    "lon": -0.111,
     "population_density": 8900,
-    "tfl_corridors": ["A10", "A1", "North Circular (A406)"],
+    "tfl_corridors": [
+      "A10",
+      "A1",
+      "North Circular (A406)"
+    ],
     "free_flow_kmh": 33.0,
     "traffic_speed_factor": 0.97,
     "aqi_factor": 1.01,
-    "energy_weight": 0.03,
-    "temp_offset_c": 0.0
+    "energy_weight": 0.0235,
+    "temp_offset_c": 0.0,
+    "annual_energy_gwh": 900,
+    "energy_profile": {
+      "domestic_share": 0.54,
+      "commercial_share": 0.37,
+      "baseload_share": 0.09
+    }
   },
   {
     "district_id": "redbridge",
     "short_code": "RED",
     "district_name": "Redbridge",
     "zone_type": "northeast_corridor",
-    "lat": 51.5590,
+    "lat": 51.559,
     "lon": 0.0741,
     "population_density": 5500,
-    "tfl_corridors": ["A12", "North Circular (A406)", "A13"],
+    "tfl_corridors": [
+      "A12",
+      "North Circular (A406)",
+      "A13"
+    ],
     "free_flow_kmh": 39.0,
     "traffic_speed_factor": 1.15,
     "aqi_factor": 0.98,
-    "energy_weight": 0.03,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0239,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 915,
+    "energy_profile": {
+      "domestic_share": 0.6,
+      "commercial_share": 0.32,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "waltham_forest",
@@ -352,12 +578,22 @@
     "lat": 51.5908,
     "lon": -0.0134,
     "population_density": 7200,
-    "tfl_corridors": ["North Circular (A406)", "A12", "A10"],
+    "tfl_corridors": [
+      "North Circular (A406)",
+      "A12",
+      "A10"
+    ],
     "free_flow_kmh": 36.0,
     "traffic_speed_factor": 1.06,
     "aqi_factor": 0.98,
-    "energy_weight": 0.02,
-    "temp_offset_c": 0.0
+    "energy_weight": 0.0214,
+    "temp_offset_c": 0.0,
+    "annual_energy_gwh": 820,
+    "energy_profile": {
+      "domestic_share": 0.58,
+      "commercial_share": 0.33,
+      "baseload_share": 0.09
+    }
   },
   {
     "district_id": "merton",
@@ -367,12 +603,22 @@
     "lat": 51.4098,
     "lon": -0.2108,
     "population_density": 5700,
-    "tfl_corridors": ["A24", "A3", "South Circular (A205)"],
+    "tfl_corridors": [
+      "A24",
+      "A3",
+      "South Circular (A205)"
+    ],
     "free_flow_kmh": 37.0,
     "traffic_speed_factor": 1.09,
     "aqi_factor": 0.97,
-    "energy_weight": 0.02,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0205,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 785,
+    "energy_profile": {
+      "domestic_share": 0.54,
+      "commercial_share": 0.37,
+      "baseload_share": 0.09
+    }
   },
   {
     "district_id": "richmond",
@@ -380,14 +626,23 @@
     "district_name": "Richmond",
     "zone_type": "thames_parks",
     "lat": 51.4479,
-    "lon": -0.3260,
+    "lon": -0.326,
     "population_density": 3400,
-    "tfl_corridors": ["A316", "South Circular (A205)"],
+    "tfl_corridors": [
+      "A316",
+      "South Circular (A205)"
+    ],
     "free_flow_kmh": 40.0,
     "traffic_speed_factor": 1.18,
     "aqi_factor": 0.94,
     "energy_weight": 0.02,
-    "temp_offset_c": -0.2
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 765,
+    "energy_profile": {
+      "domestic_share": 0.6,
+      "commercial_share": 0.33,
+      "baseload_share": 0.07
+    }
   },
   {
     "district_id": "kingston",
@@ -397,12 +652,21 @@
     "lat": 51.4085,
     "lon": -0.3064,
     "population_density": 4500,
-    "tfl_corridors": ["A3", "A316"],
+    "tfl_corridors": [
+      "A3",
+      "A316"
+    ],
     "free_flow_kmh": 42.0,
     "traffic_speed_factor": 1.24,
     "aqi_factor": 0.95,
-    "energy_weight": 0.02,
-    "temp_offset_c": -0.2
+    "energy_weight": 0.0174,
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 665,
+    "energy_profile": {
+      "domestic_share": 0.52,
+      "commercial_share": 0.4,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "sutton",
@@ -412,12 +676,21 @@
     "lat": 51.3618,
     "lon": -0.1945,
     "population_density": 4800,
-    "tfl_corridors": ["A24", "A23"],
+    "tfl_corridors": [
+      "A24",
+      "A23"
+    ],
     "free_flow_kmh": 40.0,
     "traffic_speed_factor": 1.18,
     "aqi_factor": 0.95,
-    "energy_weight": 0.02,
-    "temp_offset_c": -0.2
+    "energy_weight": 0.0182,
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 695,
+    "energy_profile": {
+      "domestic_share": 0.6,
+      "commercial_share": 0.32,
+      "baseload_share": 0.08
+    }
   },
   {
     "district_id": "harrow",
@@ -427,12 +700,22 @@
     "lat": 51.5898,
     "lon": -0.3346,
     "population_density": 5200,
-    "tfl_corridors": ["A41", "A40", "North Circular (A406)"],
+    "tfl_corridors": [
+      "A41",
+      "A40",
+      "North Circular (A406)"
+    ],
     "free_flow_kmh": 39.0,
     "traffic_speed_factor": 1.15,
     "aqi_factor": 0.96,
-    "energy_weight": 0.02,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0213,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 815,
+    "energy_profile": {
+      "domestic_share": 0.62,
+      "commercial_share": 0.31,
+      "baseload_share": 0.07
+    }
   },
   {
     "district_id": "barking",
@@ -440,14 +723,23 @@
     "district_name": "Barking",
     "zone_type": "east_industrial",
     "lat": 51.5362,
-    "lon": 0.0810,
+    "lon": 0.081,
     "population_density": 6000,
-    "tfl_corridors": ["A13", "A12"],
+    "tfl_corridors": [
+      "A13",
+      "A12"
+    ],
     "free_flow_kmh": 41.0,
     "traffic_speed_factor": 1.21,
     "aqi_factor": 0.99,
-    "energy_weight": 0.02,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0215,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 825,
+    "energy_profile": {
+      "domestic_share": 0.4,
+      "commercial_share": 0.3,
+      "baseload_share": 0.3
+    }
   },
   {
     "district_id": "bexley",
@@ -457,12 +749,21 @@
     "lat": 51.4549,
     "lon": 0.1505,
     "population_density": 4100,
-    "tfl_corridors": ["A2", "A20"],
+    "tfl_corridors": [
+      "A2",
+      "A20"
+    ],
     "free_flow_kmh": 43.0,
     "traffic_speed_factor": 1.26,
     "aqi_factor": 0.96,
-    "energy_weight": 0.02,
-    "temp_offset_c": -0.1
+    "energy_weight": 0.0225,
+    "temp_offset_c": -0.1,
+    "annual_energy_gwh": 860,
+    "energy_profile": {
+      "domestic_share": 0.54,
+      "commercial_share": 0.3,
+      "baseload_share": 0.16
+    }
   },
   {
     "district_id": "havering",
@@ -472,11 +773,20 @@
     "lat": 51.5779,
     "lon": 0.2121,
     "population_density": 2300,
-    "tfl_corridors": ["A12", "A13"],
+    "tfl_corridors": [
+      "A12",
+      "A13"
+    ],
     "free_flow_kmh": 45.0,
     "traffic_speed_factor": 1.32,
     "aqi_factor": 0.94,
-    "energy_weight": 0.02,
-    "temp_offset_c": -0.2
+    "energy_weight": 0.0232,
+    "temp_offset_c": -0.2,
+    "annual_energy_gwh": 890,
+    "energy_profile": {
+      "domestic_share": 0.56,
+      "commercial_share": 0.32,
+      "baseload_share": 0.12
+    }
   }
 ]

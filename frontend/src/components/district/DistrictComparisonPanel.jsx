@@ -307,7 +307,7 @@ function DistrictComparisonPanel({ chartData, chartInsights, isLive = true }) {
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
                   <XAxis dataKey="name" tick={X_TICK} axisLine={false} tickLine={false} interval={0} angle={-45} textAnchor="end" height={76} dy={6} />
-                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} domain={[0, (max) => Math.ceil((max + 10) / 10) * 10]} />
+                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} domain={[0, (max) => (Number.isFinite(max) ? Math.ceil((max + 10) / 10) * 10 : 50)]} />
                   <Tooltip isAnimationActive={false} cursor={{ fill: '#f8fafc', radius: 8 }} content={<TrafficChartTooltip avgTraffic={chartInsights.avgTraffic} />} />
                   <ReferenceLine y={chartInsights.avgTraffic} stroke="#64748b" strokeDasharray="4 4" strokeWidth={1.5} label={{ value: `Ort. ${chartInsights.avgTraffic.toFixed(1)} km/s`, position: 'insideTopRight', fill: '#64748b', fontSize: 11, fontWeight: 700 }} />
                   <Bar dataKey="traffic" name="Hız" radius={[6, 6, 2, 2]} maxBarSize={26} isAnimationActive={false}>
@@ -398,12 +398,12 @@ function DistrictComparisonPanel({ chartData, chartInsights, isLive = true }) {
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
                   <XAxis dataKey="name" tick={X_TICK} axisLine={false} tickLine={false} interval={0} angle={-45} textAnchor="end" height={76} dy={6} />
-                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} domain={[0, (max) => Math.ceil((max + 60) / 50) * 50]} />
+                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} domain={[0, (max) => (Number.isFinite(max) ? Math.ceil((max + 60) / 50) * 50 : 300)]} />
                   <Tooltip isAnimationActive={false} cursor={{ fill: '#fffbeb', radius: 8 }} content={<EnergyChartTooltip avgEnergy={chartInsights.avgEnergy} />} />
                   <ReferenceLine y={chartInsights.avgEnergy} stroke="#b45309" strokeDasharray="4 4" strokeWidth={1.5} label={{ value: `Ort. ${Math.round(chartInsights.avgEnergy)} MW`, position: 'insideTopRight', fill: '#b45309', fontSize: 11, fontWeight: 700 }} />
                   <Bar dataKey="energy" name="Yük" radius={[6, 6, 2, 2]} maxBarSize={26} isAnimationActive={false}>
                     {chartData.map((entry) => <Cell key={entry.fullName} fill={`url(#${getEnergyBarStyle(entry.energy, chartInsights.avgEnergy).gradId})`} />)}
-                    <LabelList dataKey="energy" position="top" offset={5} formatter={(val) => `${Math.round(Number(val))}`} style={LABEL_STYLE} />
+                    <LabelList dataKey="energy" position="top" offset={5} formatter={(val) => (val != null ? `${Math.round(Number(val))}` : '')} style={LABEL_STYLE} />
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>
@@ -504,14 +504,13 @@ function DistrictComparisonPanel({ chartData, chartInsights, isLive = true }) {
                 <BarChart data={chartData} margin={{ top: 24, right: 16, left: -12, bottom: 12 }} barCategoryGap="14%">
                   <defs>
                     <linearGradient id="gradAqiVeryGood" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#059669" stopOpacity={1} /><stop offset="100%" stopColor="#34d399" stopOpacity={0.85} /></linearGradient>
-                    <linearGradient id="gradAqiGood" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#10b981" stopOpacity={0.95} /><stop offset="100%" stopColor="#6ee7b7" stopOpacity={0.8} /></linearGradient>
                     <linearGradient id="gradAqiModerate" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#f59e0b" stopOpacity={1} /><stop offset="100%" stopColor="#fcd34d" stopOpacity={0.82} /></linearGradient>
                     <linearGradient id="gradAqiSensitive" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#ea580c" stopOpacity={1} /><stop offset="100%" stopColor="#fb923c" stopOpacity={0.82} /></linearGradient>
                     <linearGradient id="gradAqiBad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#e11d48" stopOpacity={1} /><stop offset="100%" stopColor="#fb7185" stopOpacity={0.85} /></linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
                   <XAxis dataKey="name" tick={X_TICK} axisLine={false} tickLine={false} interval={0} angle={-45} textAnchor="end" height={76} dy={6} />
-                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} domain={[0, (max) => Math.ceil((max + 15) / 10) * 10]} />
+                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} domain={[0, (max) => (Number.isFinite(max) ? Math.ceil((max + 15) / 10) * 10 : 100)]} />
                   <Tooltip isAnimationActive={false} cursor={{ fill: '#ecfdf5', radius: 8 }} content={<AqiChartTooltip avgAqi={chartInsights.avgAqi} />} />
                   <ReferenceLine y={chartInsights.avgAqi} stroke="#047857" strokeDasharray="4 4" strokeWidth={1.5} label={{ value: `Ort. ${Math.round(chartInsights.avgAqi)} puan`, position: 'insideTopRight', fill: '#047857', fontSize: 11, fontWeight: 700 }} />
                   <Bar dataKey="aqi" name="Hava Puanı" radius={[6, 6, 2, 2]} maxBarSize={26} isAnimationActive={false}>
@@ -525,11 +524,10 @@ function DistrictComparisonPanel({ chartData, chartInsights, isLive = true }) {
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-[11px] font-medium text-slate-500">
             <div className="flex flex-wrap items-center gap-3">
-              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />İyi (0–20)</span>
-              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-emerald-400" />Makul (21–40)</span>
-              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-amber-400" />Orta (41–60)</span>
-              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-orange-500" />Kötü (61–80)</span>
-              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-rose-500" />Çok Kötü (80+)</span>
+              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />İyi (0–50)</span>
+              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-amber-400" />Orta (51–100)</span>
+              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-orange-500" />Hassas (101–150)</span>
+              <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-rose-500" />Sağlıksız (151+)</span>
             </div>
             <div className="flex items-center gap-3">
               <span className="inline-flex items-center gap-1.5 text-slate-400"><span className="w-4 border-t-2 border-dashed border-emerald-600" />Şehir ort.</span>
@@ -600,7 +598,7 @@ function DistrictComparisonPanel({ chartData, chartInsights, isLive = true }) {
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
                   <XAxis dataKey="name" tick={X_TICK} axisLine={false} tickLine={false} interval={0} angle={-45} textAnchor="end" height={76} dy={6} />
-                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} tickFormatter={(v) => `${v}°`} domain={[(min) => Math.min(0, Math.floor(min - 2)), (max) => Math.ceil(max + 4)]} />
+                  <YAxis tick={Y_TICK} axisLine={false} tickLine={false} allowDecimals={false} tickFormatter={(v) => `${v}°`} domain={[(min) => (Number.isFinite(min) ? Math.min(0, Math.floor(min - 2)) : 0), (max) => (Number.isFinite(max) ? Math.ceil(max + 4) : 25)]} />
                   <Tooltip isAnimationActive={false} cursor={{ fill: '#ecfeff', radius: 8 }} content={<TempChartTooltip avgTemp={chartInsights.avgTemp} />} />
                   <ReferenceLine y={chartInsights.avgTemp} stroke="#0e7490" strokeDasharray="4 4" strokeWidth={1.5} label={{ value: `Ort. ${chartInsights.avgTemp.toFixed(1)} °C`, position: 'insideTopRight', fill: '#0e7490', fontSize: 11, fontWeight: 700 }} />
                   <Bar dataKey="temp" name="Sıcaklık" radius={[6, 6, 2, 2]} maxBarSize={26} isAnimationActive={false}>
