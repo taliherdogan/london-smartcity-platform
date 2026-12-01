@@ -1050,10 +1050,9 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
             <li className="flex items-start gap-1.5">
               <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-red-600" />
               <span>
-                <strong className="text-slate-800">Dinamik Normal &amp; % Fark Tespiti:</strong>{' '}
-                Her bölgenin kendi geçmiş normali ve 32 Londra bölgesinin ortancası dinamik olarak
-                hesaplanır; normal değere göre belirgin yüzde veya birim fark oluştuğunda Uyarı
-                (Sarı) veya Kritik (Kırmızı) alarm üretilir.
+                <strong className="text-slate-800">Dinamik Normal &amp; Sapma Tespiti:</strong>{' '}
+                Her ilçe kendi geçmiş ortalamasına göre canlı olarak izlenir; anlık veri normalden
+                belirgin oranda saptığında Uyarı (Sarı) veya Kritik (Kırmızı) alarm oluşturulur.
               </span>
             </li>
             <li className="flex items-start gap-1.5">
