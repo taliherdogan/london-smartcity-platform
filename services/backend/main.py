@@ -312,7 +312,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -321,10 +321,36 @@ class RateRequest(BaseModel):
     rate: int = Field(..., ge=10, le=MAX_EVENT_RATE, description="Target events per second")
 
 
-class AnomalyRequest(BaseModel):
+VALID_ANOMALY_DOMAINS = ("traffic", "weather", "air_quality", "energy")
+DEFAULT_FACTOR_SUBTYPES: dict[str, str] = {
+    "traffic": "low",
+    "weather": "wind",
+    "air_quality": "high",
+    "energy": "high",
+}
+VALID_FACTOR_SUBTYPES: dict[str, tuple[str, ...]] = {
+    "traffic": ("default", "low"),
+    "weather": ("default", "wind", "heat", "cold"),
+    "air_quality": ("default", "high"),
+    "energy": ("default", "high", "low"),
+}
+
+
+class AnomalyFactor(BaseModel):
     domain: str = Field(..., pattern="^(traffic|weather|air_quality|energy)$")
-    district_id: str = Field(default="westminster")
-    duration_sec: int = Field(default=15, ge=5, le=60)
+    severity: str | None = Field(default=None, pattern="^(warning|critical)$")
+    subtype: str = Field(default="default", pattern="^(default|low|high|wind|heat|cold)$")
+
+
+class AnomalyRequest(BaseModel):
+    domain: str | None = Field(default=None, pattern="^(traffic|weather|air_quality|energy)$")
+    domains: list[str] | None = Field(default=None)
+    factors: list[AnomalyFactor] | None = Field(default=None)
+    district_id: str | None = Field(default=None)
+    district_ids: list[str] | None = Field(default=None)
+    duration_sec: int = Field(default=20, ge=5, le=120)
+    severity: str = Field(default="critical", pattern="^(warning|critical)$")
+    scenario_name: str | None = Field(default=None, max_length=80)
 
 
 class BackfillRequest(BaseModel):
@@ -480,11 +506,87 @@ def _valid_district_ids() -> set[str]:
 async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
     r = _require_redis()
     valid_ids = _valid_district_ids()
-    if req.district_id != "all" and valid_ids and req.district_id not in valid_ids:
-        raise HTTPException(status_code=400, detail=f"Unknown district_id: {req.district_id}")
+
+    normalized_factors: list[dict[str, str]] = []
+    seen_domains: set[str] = set()
+    if req.factors:
+        for f in req.factors:
+            if f.domain in seen_domains:
+                continue
+            allowed_subtypes = VALID_FACTOR_SUBTYPES.get(f.domain, ("default",))
+            if f.subtype not in allowed_subtypes:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid subtype '{f.subtype}' for domain '{f.domain}'",
+                )
+            seen_domains.add(f.domain)
+            eff_subtype = DEFAULT_FACTOR_SUBTYPES[f.domain] if f.subtype == "default" else f.subtype
+            normalized_factors.append(
+                {
+                    "domain": f.domain,
+                    "severity": f.severity or req.severity,
+                    "subtype": eff_subtype,
+                }
+            )
+    elif req.domains:
+        for dom in req.domains:
+            if dom not in VALID_ANOMALY_DOMAINS:
+                raise HTTPException(status_code=422, detail=f"Invalid domain: {dom}")
+            if dom in seen_domains:
+                continue
+            seen_domains.add(dom)
+            normalized_factors.append(
+                {
+                    "domain": dom,
+                    "severity": req.severity,
+                    "subtype": DEFAULT_FACTOR_SUBTYPES[dom],
+                }
+            )
+    elif req.domain:
+        normalized_factors.append(
+            {
+                "domain": req.domain,
+                "severity": req.severity,
+                "subtype": DEFAULT_FACTOR_SUBTYPES[req.domain],
+            }
+        )
+    else:
+        raise HTTPException(status_code=422, detail="At least one domain or factor is required")
+
+    if req.district_ids:
+        raw_dids = [str(d).strip() for d in req.district_ids if str(d).strip()]
+        if not raw_dids:
+            raw_dids = ["westminster"]
+        if "all" in raw_dids:
+            normalized_district_ids = ["all"]
+            primary_district_id = "all"
+        else:
+            normalized_district_ids = list(dict.fromkeys(raw_dids))
+            if valid_ids:
+                unknown = [d for d in normalized_district_ids if d not in valid_ids]
+                if unknown:
+                    raise HTTPException(status_code=400, detail=f"Unknown district_id: {unknown[0]}")
+            primary_district_id = (
+                normalized_district_ids[0] if len(normalized_district_ids) == 1 else "multi"
+            )
+    else:
+        did = (req.district_id or "westminster").strip()
+        if did != "all" and valid_ids and did not in valid_ids:
+            raise HTTPException(status_code=400, detail=f"Unknown district_id: {did}")
+        normalized_district_ids = [did]
+        primary_district_id = did
+
+    domains = [f["domain"] for f in normalized_factors]
+    severities = {f["severity"] for f in normalized_factors}
+    overall_severity = "critical" if "critical" in severities else "warning"
     payload = {
-        "domain": req.domain,
-        "district_id": req.district_id,
+        "domain": domains[0] if len(domains) == 1 else "multi",
+        "domains": domains,
+        "factors": normalized_factors,
+        "district_id": primary_district_id,
+        "district_ids": normalized_district_ids,
+        "severity": overall_severity,
+        "scenario_name": (req.scenario_name or "").strip() or None,
         "expires_at": time.time() + req.duration_sec,
         "duration_sec": req.duration_sec,
     }
@@ -492,8 +594,26 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
         await r.set(REDIS_ANOMALY_KEY, json.dumps(payload), ex=req.duration_sec + 5)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Redis unavailable: {exc}") from exc
-    logger.info("Triggered %ds test anomaly: domain=%s district=%s", req.duration_sec, req.domain, req.district_id)
+    logger.info(
+        "Triggered %ds %s test anomaly: domains=%s districts=%s scenario=%s",
+        req.duration_sec,
+        overall_severity,
+        ",".join(domains),
+        ",".join(normalized_district_ids),
+        payload["scenario_name"] or "-",
+    )
     return {"ok": True, "anomaly": payload}
+
+
+@app.delete("/api/control/anomaly")
+async def stop_anomaly() -> dict[str, Any]:
+    r = _require_redis()
+    try:
+        deleted = int(await r.delete(REDIS_ANOMALY_KEY))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Redis unavailable: {exc}") from exc
+    logger.info("Stopped active test anomaly (deleted=%d)", deleted)
+    return {"ok": True, "stopped": deleted > 0}
 
 
 @app.get("/api/districts")

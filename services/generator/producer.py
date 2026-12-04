@@ -27,7 +27,7 @@ import redis
 from confluent_kafka import Producer
 
 try:
-    import orjson
+    import orjson  # type: ignore[import-not-found]
 
     def _dumps_bytes(obj: dict[str, Any]) -> bytes:
         return orjson.dumps(obj)
@@ -77,11 +77,17 @@ REDIS_ANOMALY_KEY = "smartcity:control:anomaly"
 REDIS_INFRA_GEN_KEY = "smartcity:infra:generator"
 REDIS_INTERNET_KEY = "smartcity:infra:internet"
 INTERNET_CHECK_INTERVAL = float(os.getenv("INTERNET_CHECK_INTERVAL_SEC", "3.0"))
-# Use pure IP literals so socket.create_connection never blocks on glibc getaddrinfo() DNS retries
+# Use pure IP literals first (port 53 and 443, since some ISPs/firewalls block DoH on 443)
+# so socket.create_connection never blocks on glibc getaddrinfo() DNS retries
 INTERNET_PROBE_HOSTS = (
+    ("1.1.1.1", 53),
+    ("8.8.8.8", 53),
     ("1.1.1.1", 443),
     ("8.8.8.8", 443),
-    ("9.9.9.9", 443),
+)
+INTERNET_FALLBACK_HOSTS = (
+    ("api.open-meteo.com", 443),
+    ("api.tfl.gov.uk", 443),
 )
 HEALTH_FILE = "/tmp/generator_healthy"
 
@@ -132,15 +138,36 @@ def load_districts() -> list[dict[str, Any]]:
     return districts
 
 
+def _probe_fallback_hosts(result: list[bool]) -> None:
+    for host, port in INTERNET_FALLBACK_HOSTS:
+        try:
+            with socket.create_connection((host, port), timeout=1.5):
+                result[0] = True
+                return
+        except OSError:
+            continue
+
+
 def _has_internet_access() -> bool:
     """Fast TCP connectivity probe to detect internet loss within seconds."""
     for host, port in INTERNET_PROBE_HOSTS:
         try:
-            with socket.create_connection((host, port), timeout=1.5):
+            with socket.create_connection((host, port), timeout=1.0):
                 return True
         except OSError:
             continue
-    return False
+
+    # Fallback to actual upstream API hosts in a bounded thread so blocked
+    # direct-IP probes don't cause false offline states while avoiding DNS stalls.
+    result = [False]
+    probe_thread = threading.Thread(
+        target=_probe_fallback_hosts,
+        args=(result,),
+        daemon=True,
+    )
+    probe_thread.start()
+    probe_thread.join(timeout=2.0)
+    return result[0]
 
 
 def connectivity_loop(r: redis.Redis) -> None:
@@ -224,6 +251,46 @@ def _district_tfl_multiplier(district: dict[str, Any], corridor_statuses: dict[s
     return round(0.6 * avg_m + 0.4 * min_m, 3), disrupted
 
 
+def _match_injected_factor(
+    anomaly: dict[str, Any] | None,
+    domain: str,
+    district_id: str,
+) -> dict[str, str] | None:
+    """Return matching injected factor {domain, severity, subtype} for (domain, district_id), or None."""
+    if not anomaly:
+        return None
+
+    district_ids = anomaly.get("district_ids")
+    if isinstance(district_ids, list) and district_ids:
+        district_match = ("all" in district_ids) or (district_id in district_ids)
+    else:
+        district_match = anomaly.get("district_id") in (None, "all", district_id)
+    if not district_match:
+        return None
+
+    default_sev = str(anomaly.get("severity") or "critical")
+    factors = anomaly.get("factors")
+    if isinstance(factors, list) and factors:
+        for f in factors:
+            if isinstance(f, dict) and f.get("domain") == domain:
+                return {
+                    "domain": domain,
+                    "severity": str(f.get("severity") or default_sev),
+                    "subtype": str(f.get("subtype") or "default"),
+                }
+        return None
+
+    domains = anomaly.get("domains")
+    if isinstance(domains, list) and domains:
+        if domain in domains:
+            return {"domain": domain, "severity": default_sev, "subtype": "default"}
+        return None
+
+    if anomaly.get("domain") == domain:
+        return {"domain": domain, "severity": default_sev, "subtype": "default"}
+    return None
+
+
 def build_event(
     seq: int,
     domain: str,
@@ -242,11 +309,10 @@ def build_event(
     sensor_idx = ((seq // max(1, sensor_stride)) & 3) + 1
     sensor_id = f"LON-{domain[:3].upper()}-{district['_short_id']}-{sensor_idx:02d}"
 
-    is_injected = (
-        anomaly is not None
-        and anomaly.get("domain") == domain
-        and (anomaly.get("district_id") in (None, "all", did))
-    )
+    matched_factor = _match_injected_factor(anomaly, domain, did)
+    is_injected = matched_factor is not None
+    injected_severity = matched_factor["severity"] if matched_factor else "critical"
+    injected_subtype = matched_factor["subtype"] if matched_factor else "default"
 
     if domain == "traffic":
         tfl_mult, dist_disrupted = tfl_cache.get(did, (1.0, 0))
@@ -260,8 +326,12 @@ def build_event(
             base_vol * (1.15 - (free_flow / 120.0) + dist_disrupted * 0.22) + random.gauss(0, 3.0),
         )
         if is_injected:
-            speed = random.uniform(4.5, 9.5)
-            vol = max(vol * 1.85, 130.0)
+            if injected_severity == "warning":
+                speed = max(6.0, base_speed - random.uniform(4.2, 5.2))
+                vol = max(vol * 1.35, 95.0)
+            else:
+                speed = random.uniform(4.5, 9.5)
+                vol = max(vol * 1.85, 130.0)
 
         speed = round(max(3.5, min(free_flow * 1.12, speed)), 2)
         congestion = round(max(6.0, min(96.0, (1.0 - speed / (free_flow * 1.05)) * 100.0)), 1)
@@ -293,8 +363,24 @@ def build_event(
         humidity = max(20.0, min(100.0, base_hum + random.gauss(0, 0.5)))
         precip = max(0.0, base_precip + (max(0.0, random.gauss(0, 0.02)) if base_precip > 0 else 0.0))
         if is_injected:
-            wind = random.uniform(19.5, 26.0)
-            precip = round(random.uniform(6.5, 14.0), 2)
+            if injected_subtype == "heat":
+                if injected_severity == "warning":
+                    temp = base_temp + random.uniform(3.0, 4.0)
+                else:
+                    temp = base_temp + random.uniform(8.5, 12.5)
+                    humidity = max(20.0, humidity - random.uniform(12.0, 22.0))
+            elif injected_subtype == "cold":
+                if injected_severity == "warning":
+                    temp = base_temp - random.uniform(3.0, 4.0)
+                else:
+                    temp = base_temp - random.uniform(8.5, 12.5)
+            else:
+                if injected_severity == "warning":
+                    wind = base_wind + random.uniform(3.8, 5.0)
+                    precip = round(random.uniform(2.0, 4.5), 2)
+                else:
+                    wind = random.uniform(19.5, 26.0)
+                    precip = round(random.uniform(6.5, 14.0), 2)
 
         metric_name = "temperature_c"
         value = round(temp, 2)
@@ -326,11 +412,16 @@ def build_event(
         no2 = max(1.0, base_no2 + random.gauss(0, 0.5))
         ozone = max(2.0, base_ozone + random.gauss(0, 0.8))
         if is_injected:
-            pm25 = random.uniform(62.0, 110.0)
-            pm10 = random.uniform(165.0, 275.0)
-            no2 = random.uniform(220.0, 720.0)
-            ozone = random.uniform(155.0, 210.0)
-            aqi = compute_us_aqi(pm2_5=pm25, pm10=pm10, no2=no2, ozone=ozone)
+            if injected_severity == "warning":
+                aqi = base_aqi + random.uniform(11.0, 15.0)
+                pm25 = max(pm25 * 1.45, 28.0)
+                pm10 = max(pm10 * 1.45, 55.0)
+            else:
+                pm25 = random.uniform(62.0, 110.0)
+                pm10 = random.uniform(165.0, 275.0)
+                no2 = random.uniform(220.0, 720.0)
+                ozone = random.uniform(155.0, 210.0)
+                aqi = compute_us_aqi(pm2_5=pm25, pm10=pm10, no2=no2, ozone=ozone)
         else:
             calc_aqi = compute_us_aqi(pm2_5=pm25, pm10=pm10, no2=no2, ozone=ozone)
             aqi = max(base_aqi + random.gauss(0, 0.5), calc_aqi)
@@ -349,7 +440,7 @@ def build_event(
         national_mw = float(base["value"])
         london_metro_mw = national_mw * LONDON_ENERGY_SHARE
         if energy_load_cache and did in energy_load_cache:
-            district_mw = float(energy_load_cache[did])
+            district_mw = energy_load_cache[did]
         else:
             district_mw = max(MIN_DISTRICT_LOAD_MW, london_metro_mw * float(district["energy_weight"]))
         load = district_mw + random.gauss(0, district_mw * 0.008)
@@ -360,7 +451,16 @@ def build_event(
         )
         carbon_gco2 = max(12.0, float(base["secondary"].get("carbon_intensity_gco2", 185.0)) + random.gauss(0, 1.5))
         if is_injected:
-            load = district_mw * random.uniform(1.38, 1.58)
+            if injected_subtype == "low":
+                if injected_severity == "warning":
+                    load = district_mw * random.uniform(0.85, 0.88)
+                else:
+                    load = district_mw * random.uniform(0.52, 0.68)
+            else:
+                if injected_severity == "warning":
+                    load = district_mw * random.uniform(1.12, 1.15)
+                else:
+                    load = district_mw * random.uniform(1.38, 1.58)
 
         metric_name = "district_load_mw"
         value = round(max(MIN_DISTRICT_LOAD_MW, load), 2)
@@ -384,7 +484,7 @@ def build_event(
         "unit": unit,
         "secondary_metrics": secondary,
         "data_source": f"{base['provider']} ({base['status']})",
-        "is_injected_anomaly": bool(is_injected),
+        "is_injected_anomaly": is_injected,
         "event_time": now_iso,
         "produced_at_ms": now_ms,
     }
@@ -668,7 +768,7 @@ def main() -> None:
                     len(producer),
                     backpressure_hits,
                     dropped_events,
-                    active_anomaly.get("domain") if active_anomaly else "none",
+                    ",".join(active_anomaly.get("domains") or [str(active_anomaly.get("domain"))]) if active_anomaly else "none",
                 )
                 last_log = tick_start
 

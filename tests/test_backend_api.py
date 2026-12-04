@@ -46,6 +46,14 @@ class _FakeAsyncRedis:
         self.store[key] = value
         return True
 
+    async def delete(self, *keys: str) -> int:
+        deleted = 0
+        for key in keys:
+            if key in self.store:
+                del self.store[key]
+                deleted += 1
+        return deleted
+
     async def scan_iter(self, match: str = "*"):
         prefix = match.rstrip("*")
         for k in list(self.store.keys()):
@@ -121,13 +129,181 @@ def test_control_anomaly_validation(fake_redis: _FakeAsyncRedis) -> None:
     )
     assert bad_dist.status_code == 400
 
+    bad_sev = _request(
+        "POST",
+        "/api/control/anomaly",
+        json={"domain": "traffic", "district_id": "westminster", "duration_sec": 10, "severity": "extreme"},
+    )
+    assert bad_sev.status_code == 422
+
     ok = _request(
         "POST",
         "/api/control/anomaly",
-        json={"domain": "traffic", "district_id": "westminster", "duration_sec": 10},
+        json={"domain": "traffic", "district_id": "westminster", "duration_sec": 10, "severity": "warning"},
     )
     assert ok.status_code == 200
+    assert ok.json()["anomaly"]["severity"] == "warning"
     assert backend_main.REDIS_ANOMALY_KEY in fake_redis.store
+
+    stop = _request("DELETE", "/api/control/anomaly")
+    assert stop.status_code == 200
+    assert stop.json() == {"ok": True, "stopped": True}
+    assert backend_main.REDIS_ANOMALY_KEY not in fake_redis.store
+
+
+def test_control_anomaly_multifactor_and_multidistrict(fake_redis: _FakeAsyncRedis) -> None:
+    # Missing domain/domains/factors -> 422
+    empty = _request("POST", "/api/control/anomaly", json={"duration_sec": 30})
+    assert empty.status_code == 422
+
+    # Invalid subtype for traffic -> 400
+    bad_subtype = _request(
+        "POST",
+        "/api/control/anomaly",
+        json={
+            "factors": [{"domain": "traffic", "severity": "critical", "subtype": "heat"}],
+            "district_ids": ["westminster"],
+            "duration_sec": 30,
+        },
+    )
+    assert bad_subtype.status_code == 400
+
+    # Unknown borough in district_ids -> 400
+    bad_multi_dist = _request(
+        "POST",
+        "/api/control/anomaly",
+        json={
+            "factors": [{"domain": "weather", "subtype": "cold"}],
+            "district_ids": ["westminster", "fake_borough"],
+            "duration_sec": 30,
+        },
+    )
+    assert bad_multi_dist.status_code == 400
+
+    # Valid multi-factor + multi-district request
+    ok = _request(
+        "POST",
+        "/api/control/anomaly",
+        json={
+            "factors": [
+                {"domain": "weather", "severity": "warning", "subtype": "cold"},
+                {"domain": "energy", "severity": "critical", "subtype": "high"},
+                {"domain": "traffic", "severity": "critical", "subtype": "low"},
+            ],
+            "district_ids": ["westminster", "camden"],
+            "duration_sec": 45,
+            "scenario_name": "Soğuk + Enerji + Trafik",
+        },
+    )
+    assert ok.status_code == 200
+    anom = ok.json()["anomaly"]
+    assert anom["domain"] == "multi"
+    assert anom["domains"] == ["weather", "energy", "traffic"]
+    assert anom["district_id"] == "multi"
+    assert anom["district_ids"] == ["westminster", "camden"]
+    assert anom["severity"] == "critical"
+    assert anom["scenario_name"] == "Soğuk + Enerji + Trafik"
+    assert len(anom["factors"]) == 3
+    assert anom["factors"][0] == {"domain": "weather", "severity": "warning", "subtype": "cold"}
+
+    # Verify /api/sources returns the active multi-factor anomaly
+    src = _request("GET", "/api/sources")
+    assert src.status_code == 200
+    assert src.json()["active_anomaly"]["domains"] == ["weather", "energy", "traffic"]
+
+
+def test_generator_multifactor_and_subtype_injection() -> None:
+    sys.path.insert(0, str(ROOT / "services" / "generator"))
+    import producer as gen_producer  # noqa: E402
+
+    baselines = gen_producer.default_baselines()
+    district = {
+        "district_id": "westminster",
+        "district_name": "Westminster",
+        "_short_id": "WES",
+        "free_flow_kmh": 30.0,
+        "energy_weight": 0.05,
+    }
+    other_district = {
+        "district_id": "greenwich",
+        "district_name": "Greenwich",
+        "_short_id": "GRE",
+        "free_flow_kmh": 36.0,
+        "energy_weight": 0.03,
+    }
+    anomaly = {
+        "domain": "multi",
+        "domains": ["weather", "energy"],
+        "factors": [
+            {"domain": "weather", "severity": "critical", "subtype": "cold"},
+            {"domain": "energy", "severity": "critical", "subtype": "low"},
+        ],
+        "district_id": "multi",
+        "district_ids": ["westminster", "camden"],
+        "severity": "critical",
+    }
+
+    # Matching district + weather(cold) drops temperature significantly
+    w_evt = gen_producer.build_event(
+        seq=1,
+        domain="weather",
+        district=district,
+        baselines=baselines,
+        anomaly=anomaly,
+        now_ms=1700000000000,
+        now_iso="2026-12-04T12:00:00+00:00",
+        diurnal=0.8,
+        tfl_cache={"westminster": (1.0, 0)},
+        energy_load_cache={"westminster": 200.0},
+    )
+    assert w_evt["is_injected_anomaly"] is True
+    assert w_evt["value"] < float(baselines["weather"]["value"]) - 6.0
+
+    # Matching district + energy(low) drops load significantly below 200 MW
+    e_evt = gen_producer.build_event(
+        seq=2,
+        domain="energy",
+        district=district,
+        baselines=baselines,
+        anomaly=anomaly,
+        now_ms=1700000000000,
+        now_iso="2026-12-04T12:00:00+00:00",
+        diurnal=0.8,
+        tfl_cache={"westminster": (1.0, 0)},
+        energy_load_cache={"westminster": 200.0},
+    )
+    assert e_evt["is_injected_anomaly"] is True
+    assert e_evt["value"] < 145.0
+
+    # Non-selected domain in matching district is NOT injected
+    t_evt = gen_producer.build_event(
+        seq=3,
+        domain="traffic",
+        district=district,
+        baselines=baselines,
+        anomaly=anomaly,
+        now_ms=1700000000000,
+        now_iso="2026-12-04T12:00:00+00:00",
+        diurnal=0.8,
+        tfl_cache={"westminster": (1.0, 0)},
+        energy_load_cache={"westminster": 200.0},
+    )
+    assert t_evt["is_injected_anomaly"] is False
+
+    # Non-selected district is NOT injected
+    other_evt = gen_producer.build_event(
+        seq=4,
+        domain="weather",
+        district=other_district,
+        baselines=baselines,
+        anomaly=anomaly,
+        now_ms=1700000000000,
+        now_iso="2026-12-04T12:00:00+00:00",
+        diurnal=0.8,
+        tfl_cache={"greenwich": (1.0, 0)},
+        energy_load_cache={"greenwich": 120.0},
+    )
+    assert other_evt["is_injected_anomaly"] is False
 
 
 def test_storage_snapshots_rejects_inverted_date_range(fake_redis: _FakeAsyncRedis) -> None:

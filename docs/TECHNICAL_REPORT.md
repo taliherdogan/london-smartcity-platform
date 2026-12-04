@@ -15,7 +15,7 @@ Geleneksel **Batch Analytics** mimarilerinde veri önce disk tabanlı bir veri g
 | **Gecikme (Latency)** | Milisaniye – birkaç saniye | Dakika – saat – gün |
 | **Veri Yapısı** | Sınırsız olay akışı (Unbounded Stream) | Sınırlı dosya/tablo kümeleri (Bounded Dataset) |
 | **Taşıma & Arabellek** | Apache Kafka (bölümlenmiş dağıtık log) | Nesne/dosya depolama (Parquet / CSV) |
-| **Durum & Pencereleme** | Kayan pencere (Z-Score belleği) + Broadcast Join | Tam tarama veya partition bazlı sorgu |
+| **Durum & Pencereleme** | Kayan pencere (IQR belleği) + Durumlu Olay Motoru + Broadcast Join | Tam tarama veya partition bazlı sorgu |
 | **Çıkış Hedefi (Sink)** | Düşük gecikmeli Redis Pub/Sub -> WebSocket UI | Analitik raporlar, uzun dönem kapasite planlama |
 | **Temel Trade-off** | Çok düşük gecikme, sürekli çalışma maliyeti | Yüksek toplu verimlilik, geç farkındalık |
 
@@ -31,10 +31,17 @@ Spark Structured Streaming bu platformda hem **Hot Path (Redis -> Canlı Dashboa
    - Open-Meteo Forecast ve Air Quality API'leri çoklu koordinat (batch) sorgusuyla 32 Londra bölgesinin her biri için kendi koordinatından canlı hava durumu ve Avrupa AQI (EAQI) ölçümlerini çeker.
    - Elexon BMRS 5 dakikalık BK ulusal elektrik yükünün Londra metropol payı (%14) bölge ağırlıklarına göre dağıtılır ve NESO Londra Bölge 13 canlı karbon yoğunluğu (`gCO₂/kWh`) ile zenginleştirilir.
 2. **Spark Structured Streaming + Broadcast Join:**
-   - Kafka'daki 4 topic'ten (`smartcity.traffic`, `smartcity.weather`, `smartcity.air_quality`, `smartcity.energy`) gelen akış, [london_districts.json](file:///c:/Users/10tal/Downloads/Yeni%20klasör%20(24)/data/metadata/london_districts.json) metaverisiyle shuffle oluşturmadan **Broadcast Join** üzerinden zenginleştirilir.
-3. **Hibrit Anomali Tespiti:**
-   - **Katman 1 (Deterministik Eşik Kuralları):** Trafik hızı `< 12 km/s` veya yoğunluk `> %82` (aktif TfL aksamasında `< 24 km/s` uyarı), Avrupa AQI `> 80` veya `PM2.5 > 35 µg/m³` (`> 60` / `> 25` uyarı), rüzgar `> 18 m/s` (`> 12.5 m/s` uyarı), şebeke yükü canlı Elexon bazının `+%25` üzeri (`+%15` uyarı).
-   - **Katman 2 (Kayan Pencere Z-Score):** Her `(bölge, alan)` için son 30 pencere (~60 sn) üzerinde $|z| > 3.2$ istatistiksel sapma tespiti ve 90 sn uyarı soğuma (cooldown) mekanizması uygulanır.
+   - Kafka'daki 4 topic'ten (`smartcity.traffic`, `smartcity.weather`, `smartcity.air_quality`, `smartcity.energy`) gelen akış, [london_districts.json](../data/metadata/london_districts.json) metaverisiyle shuffle oluşturmadan **Broadcast Join** üzerinden zenginleştirilir.
+3. **İstatistiksel (IQR — Tukey Fences) Anomali Tespiti ve Durumlu Olay Yönetimi:**
+   - **Kayan Pencere Çeyrekler Açıklığı (`AdaptiveAnomalyDetector`):** Sabit eşikler veya Z-Score yerine her `(bölge, alan)` çifti için son **40** gözlemden oluşan sınırlı bir kayan pencere (en az **8** örnek ısınma süresi, azami **384** durum anahtarı) üzerinde doğrusal interpolasyonla $Q_1$ (25. yüzdelik), $Q_3$ (75. yüzdelik) ve normal merkez olarak *midhinge* $\frac{Q_1 + Q_3}{2}$ hesaplanır. Düz/sabit dağılımlarda yanlış pozitifleri önlemek için alan bazlı minimum alt sınırla etkin çeyrekler açıklığı $\text{IQR}_{\text{eff}} = \max(Q_3 - Q_1,\ \text{min\_iqr})$ tanımlanır; **Uyarı (Warning)** için $1.5 \times \text{IQR}_{\text{eff}}$, **Kritik (Critical)** için $3.0 \times \text{IQR}_{\text{eff}}$ Tukey çitleri uygulanır.
+   - **Alan Bazlı Yön ve `min_iqr` Konfigürasyonu:**
+     - *Trafik (Ortalama Hız):* Tek yönlü alt kuyruk ($v < Q_1 - k \cdot \text{IQR}_{\text{eff}}$), `min_iqr = 2.0 km/s`; bölgede aktif TfL yol aksaması varsa baz pencere dondurulur (`freeze_baseline=True`) ve aksama normalleşmez.
+     - *Hava Kalitesi (AQI):* Tek yönlü üst kuyruk ($v > Q_3 + k \cdot \text{IQR}_{\text{eff}}$), `min_iqr = 6.0 puan`.
+     - *Hava Durumu (Sıcaklık & Rüzgar):* Sıcaklık çift yönlü (`min_iqr = 1.5 °C`), rüzgar hızı üst kuyruk (`min_iqr = 2.0 m/s` / `7.2 km/s`) olarak ayrı pencerelerde izlenir ve en şiddetli/yüksek sapmalı metrik raporlanır.
+     - *Enerji Yükü (MW):* Çift yönlü, bölgesel beklenen yüke uyarlanan dinamik alt sınır `min_iqr = max(5.0, ref_mw × 0.06)`.
+   - **Rejim Kayması Adaptasyonu ve Kirlenme Koruması:** Enjekte edilen test anomalileri veya dondurulmuş baz pencereleri pencere geçmişini kirletmez (`skip_update`). Doğal ve kalıcı rejim değişikliklerinde aynı yönde ardışık **4** sapmadan sonra yeni değerler pencereye yumuşak şekilde eklenir; sapma ardışık **7** mikro-batch sürerse pencere yeni normal rejime uyarlanır.
+   - **Durumlu Olay Yaşam Döngüsü ve Histerezis (`AnomalyEngine`):** Tekrarlı uyarı kartı üretimi yerine her aktif anomali tekil bir olay (*incident*) olarak izlenir; süre, tepe değer ve tekrar sayısı yerinde güncellenir. Şiddet yükseltme (`warning -> critical`) anında yapılırken, şiddet düşürme (`critical -> warning`) ve otomatik kapanma (`resolved`) salınımı (flapping) önlemek için ardışık **3** mikro-batch histerezis (veya **180 sn** gözlemlenmeme zaman aşımı) ile gerçekleştirilir.
+   - **Çapraz-Alan Bileşik Korelasyon:** Aynı ilçede birden fazla alanda eşzamanlı anomali tespit edildiğinde otomatik bileşik olaylar (`composite`) üretilir: *Hava + Trafik*, *Trafik + Hava Kalitesi*, *Hava + Enerji Yükü* ve *3+ alanda eşzamanlı Çoklu Altyapı Baskısı* (`critical`). Pencere geçmişi ve olay durumu yeniden başlatmalara karşı Redis ve MSSQL üzerinde kalıcı olarak saklanır.
 
 ---
 

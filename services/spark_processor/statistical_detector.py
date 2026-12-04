@@ -1,87 +1,95 @@
-"""Adaptive Baseline + Percentage / Unit Threshold Anomaly Detector.
+"""Interquartile Range (IQR — Tukey Fences) Anomaly Detector.
 
-Tracks two dynamic baselines without relying on sigma (MAD/Z-score) math:
-1. Temporal Adaptive Baseline (Sliding-window median + EWMA) per district & domain
-2. Spatial London Baseline (Cross-borough median across all 32 London districts)
-
-Anomalies and severities (`warning` vs `critical`) are determined directly from
-intuitive percentage and unit deviations relative to the dynamic baseline.
+Tracks a bounded sliding window per (district, domain) and detects anomalies
+purely using Quartiles and Interquartile Range (IQR = Q3 - Q1):
+- Q1: 25th percentile (linear interpolation)
+- Q3: 75th percentile (linear interpolation)
+- Midhinge baseline: (Q1 + Q3) / 2
+- Effective IQR: max(Q3 - Q1, min_iqr) to avoid false positives on flat windows
+- Warning fence:  value < Q1 - 1.5 * IQR  or  value > Q3 + 1.5 * IQR
+- Critical fence: value < Q1 - 3.0 * IQR  or  value > Q3 + 3.0 * IQR
 """
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict, deque
 from typing import Any
 
 WINDOW_MAXLEN = 40
 MIN_TEMPORAL_SAMPLES = 8
-MIN_SPATIAL_PEERS = 6
-EWMA_ALPHA = 0.15
+WARN_IQR_MULTIPLIER = 1.5
+CRIT_IQR_MULTIPLIER = 3.0
 REGIME_SHIFT_STREAK = 4
 MAX_STATE_KEYS = 384
 
 
-def _median(values: list[float]) -> float:
-    s = sorted(values)
-    n = len(s)
-    mid = n // 2
-    if n % 2 == 1:
-        return s[mid]
-    return 0.5 * (s[mid - 1] + s[mid])
+def _percentile(sorted_values: list[float], p: float) -> float:
+    """Compute linear-interpolated percentile p in [0.0, 1.0] on a non-empty sorted list."""
+    n = len(sorted_values)
+    if n == 1:
+        return sorted_values[0]
+    pos = p * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_values[lo]
+    frac = pos - lo
+    return sorted_values[lo] + frac * (sorted_values[hi] - sorted_values[lo])
 
 
-def _meets_threshold(
-    value: float,
-    baseline: float,
+def compute_iqr_bounds(
+    values: list[float],
     *,
-    rel_diff_min: float = 0.0,
-    abs_diff_min: float = 0.0,
-    direction: str = "both",
-) -> tuple[bool, float, float]:
-    """Return (is_exceeded, signed_pct_diff, abs_diff) against baseline."""
-    diff = value - baseline
-    if direction == "low" and diff >= 0.0:
-        return False, 0.0, 0.0
-    if direction == "high" and diff <= 0.0:
-        return False, 0.0, 0.0
-
-    abs_diff = abs(diff)
-    denom = max(abs(baseline), 1e-6)
-    rel_diff = abs_diff / denom
-    signed_pct = round((diff / denom) * 100.0, 1)
-
-    rel_ok = rel_diff_min <= 0.0 or rel_diff >= rel_diff_min
-    abs_ok = abs_diff_min <= 0.0 or abs_diff >= abs_diff_min
-    return (rel_ok and abs_ok), signed_pct, abs_diff
+    min_iqr: float = 1.0,
+    warn_multiplier: float = WARN_IQR_MULTIPLIER,
+    crit_multiplier: float = CRIT_IQR_MULTIPLIER,
+) -> dict[str, float]:
+    """Compute Q1, Q3, IQR, midhinge, and Tukey warning/critical fences."""
+    s = sorted(values)
+    q1 = _percentile(s, 0.25)
+    q3 = _percentile(s, 0.75)
+    raw_iqr = max(0.0, q3 - q1)
+    eff_iqr = max(raw_iqr, max(float(min_iqr), 1e-6))
+    midhinge = 0.5 * (q1 + q3)
+    return {
+        "q1": q1,
+        "q3": q3,
+        "iqr": raw_iqr,
+        "effective_iqr": eff_iqr,
+        "midhinge": midhinge,
+        "warn_low": q1 - warn_multiplier * eff_iqr,
+        "warn_high": q3 + warn_multiplier * eff_iqr,
+        "crit_low": q1 - crit_multiplier * eff_iqr,
+        "crit_high": q3 + crit_multiplier * eff_iqr,
+    }
 
 
 class AdaptiveAnomalyDetector:
-    """Bounded, stateful dynamic-baseline percentage/unit anomaly detector."""
+    """Bounded, stateful sliding-window IQR (Interquartile Range) anomaly detector."""
 
     def __init__(
         self,
         *,
         window_maxlen: int = WINDOW_MAXLEN,
         min_temporal_samples: int = MIN_TEMPORAL_SAMPLES,
-        min_spatial_peers: int = MIN_SPATIAL_PEERS,
-        ewma_alpha: float = EWMA_ALPHA,
+        warn_multiplier: float = WARN_IQR_MULTIPLIER,
+        crit_multiplier: float = CRIT_IQR_MULTIPLIER,
         max_state_keys: int = MAX_STATE_KEYS,
     ) -> None:
         self.window_maxlen = max(10, int(window_maxlen))
         self.min_temporal_samples = max(4, int(min_temporal_samples))
-        self.min_spatial_peers = max(4, int(min_spatial_peers))
-        self.ewma_alpha = float(ewma_alpha)
+        self.warn_multiplier = float(warn_multiplier)
+        self.crit_multiplier = float(crit_multiplier)
         self.max_state_keys = max(64, int(max_state_keys))
 
         self.window_history: dict[tuple[str, str], deque[float]] = defaultdict(
             lambda: deque(maxlen=self.window_maxlen)
         )
-        self.ewma_state: dict[tuple[str, str], tuple[float, float]] = {}
         self.outlier_streak: dict[tuple[str, str], tuple[int, int]] = {}
 
     def reset(self) -> None:
         self.window_history.clear()
-        self.ewma_state.clear()
         self.outlier_streak.clear()
 
     def export_windows(self) -> dict[str, list[float]]:
@@ -101,218 +109,138 @@ class AdaptiveAnomalyDetector:
             cleaned = [float(v) for v in vals[-self.window_maxlen :]]
             if not cleaned:
                 continue
-            dq = deque(cleaned, maxlen=self.window_maxlen)
-            self.window_history[(did_k, dom_k)] = dq
-            med = _median(cleaned)
-            var = sum((x - med) ** 2 for x in cleaned) / len(cleaned)
-            self.ewma_state[(did_k, dom_k)] = (med, max(var, 1e-4))
+            self.window_history[(did_k, dom_k)] = deque(cleaned, maxlen=self.window_maxlen)
 
-    def evaluate_temporal(
+    def _normal_verdict(self, baseline_value: float | None = None) -> dict[str, Any]:
+        return {
+            "is_anomaly": False,
+            "severity": "normal",
+            "z_score": 0.0,
+            "method": "",
+            "baseline_value": round(baseline_value, 2) if baseline_value is not None else None,
+            "baseline_label": "IQR Normal Merkezi",
+            "direction": "high",
+            "threshold_label": "",
+            "iqr_stats": None,
+        }
+
+    def evaluate_iqr(
         self,
         key: tuple[str, str],
         value: float,
         *,
         is_injected: bool = False,
         freeze_baseline: bool = False,
-        warn_rel_diff: float = 0.20,
-        warn_abs_diff: float = 0.0,
+        min_iqr: float = 1.0,
+        warn_multiplier: float | None = None,
+        crit_multiplier: float | None = None,
         direction: str = "both",
-        min_floor: float = 0.5,  # kept for backward-compatible signature
-    ) -> tuple[bool, float, float | None]:
-        """Evaluate value against district's adaptive temporal baseline (median + EWMA).
+        threshold_label: str = "",
+        score_mode: str = "pct",
+        display_scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Evaluate value against district's sliding-window IQR fences.
 
-        Returns: (is_outlier, signed_pct_diff, adaptive_baseline)
+        Returns a unified verdict dictionary with `is_anomaly`, `severity`,
+        `baseline_value` (midhinge), `z_score` (signed % or unit diff), and `iqr_stats`.
         """
         if key not in self.window_history and len(self.window_history) >= self.max_state_keys:
-            return False, 0.0, None
+            return self._normal_verdict(None)
 
         skip_update = is_injected or freeze_baseline
         hist = self.window_history[key]
         if len(hist) < self.min_temporal_samples:
             if not skip_update:
                 hist.append(value)
-                prev = self.ewma_state.get(key)
-                if prev is None:
-                    self.ewma_state[key] = (value, max(min_floor * min_floor, 1.0))
-                else:
-                    ew_m, ew_v = prev
-                    diff = value - ew_m
-                    new_m = ew_m + self.ewma_alpha * diff
-                    new_v = (1.0 - self.ewma_alpha) * (ew_v + self.ewma_alpha * diff * diff)
-                    self.ewma_state[key] = (new_m, max(new_v, 1e-4))
             self.outlier_streak.pop(key, None)
-            return False, 0.0, None
+            return self._normal_verdict(None)
 
-        samples = list(hist)
-        med = _median(samples)
-        ew_mean, ew_var = self.ewma_state.get(key, (med, 1.0))
-        baseline = round(0.6 * med + 0.4 * ew_mean, 2)
-
-        is_hit, signed_pct, _ = _meets_threshold(
-            value,
-            baseline,
-            rel_diff_min=warn_rel_diff,
-            abs_diff_min=warn_abs_diff,
-            direction=direction,
+        w_mult = self.warn_multiplier if warn_multiplier is None else float(warn_multiplier)
+        c_mult = self.crit_multiplier if crit_multiplier is None else float(crit_multiplier)
+        bounds = compute_iqr_bounds(
+            list(hist),
+            min_iqr=min_iqr,
+            warn_multiplier=w_mult,
+            crit_multiplier=c_mult,
         )
+
+        q1 = bounds["q1"]
+        q3 = bounds["q3"]
+        raw_iqr = bounds["iqr"]
+        eff_iqr = bounds["effective_iqr"]
+        midhinge = bounds["midhinge"]
+        warn_low = bounds["warn_low"]
+        warn_high = bounds["warn_high"]
+        crit_low = bounds["crit_low"]
+        crit_high = bounds["crit_high"]
+
+        low_warn = direction in ("low", "both") and value < warn_low
+        high_warn = direction in ("high", "both") and value > warn_high
+        is_hit = low_warn or high_warn
 
         if not is_hit:
             if not skip_update:
                 hist.append(value)
-                diff = value - ew_mean
-                new_m = ew_mean + self.ewma_alpha * diff
-                new_v = (1.0 - self.ewma_alpha) * (ew_var + self.ewma_alpha * diff * diff)
-                self.ewma_state[key] = (new_m, max(new_v, 1e-4))
             self.outlier_streak.pop(key, None)
-            return False, signed_pct, baseline
+            return self._normal_verdict(midhinge * display_scale)
 
         if not skip_update:
-            sign = 1 if value >= baseline else -1
+            sign = 1 if value >= midhinge else -1
             prev_sign, prev_count = self.outlier_streak.get(key, (0, 0))
             streak = (prev_count + 1) if prev_sign == sign else 1
             if streak >= REGIME_SHIFT_STREAK:
-                # Natural sustained regime shift (e.g. rush hour or weather front): adapt smoothly
+                # Natural sustained regime shift (e.g. rush hour or weather front): adapt window smoothly
                 hist.append(value)
-                diff = value - ew_mean
-                new_m = ew_mean + (self.ewma_alpha * 1.5) * diff
-                new_v = (1.0 - self.ewma_alpha) * (ew_var + self.ewma_alpha * diff * diff)
-                self.ewma_state[key] = (new_m, max(new_v, 1e-4))
                 if streak >= REGIME_SHIFT_STREAK + 3:
                     hist.clear()
                     for _ in range(self.min_temporal_samples):
                         hist.append(value)
-                    self.ewma_state[key] = (value, max(ew_var, 1.0))
                     self.outlier_streak.pop(key, None)
-                    return False, 0.0, round(value, 2)
+                    return self._normal_verdict(value * display_scale)
             self.outlier_streak[key] = (sign, streak)
 
-        return True, signed_pct, baseline
+        low_crit = direction in ("low", "both") and value < crit_low
+        high_crit = direction in ("high", "both") and value > crit_high
+        severity = "critical" if (low_crit or high_crit) else "warning"
+        dir_label = "low" if low_warn else "high"
 
-    def evaluate_spatial(
-        self,
-        value: float,
-        peer_values: list[float],
-        *,
-        warn_rel_diff: float = 0.20,
-        warn_abs_diff: float = 0.0,
-        direction: str = "both",
-        min_floor: float = 0.04,  # kept for backward-compatible signature
-    ) -> tuple[bool, float, float | None]:
-        """Compare one district's metric against all peer districts in the same batch.
+        iqr_distance = ((q1 - value) / eff_iqr) if dir_label == "low" else ((value - q3) / eff_iqr)
 
-        Returns: (is_spatial_outlier, signed_pct_diff, spatial_median)
-        """
-        _ = min_floor
-        if len(peer_values) < self.min_spatial_peers:
-            return False, 0.0, None
-
-        med = _median(peer_values)
-        is_hit, signed_pct, _ = _meets_threshold(
-            value,
-            med,
-            rel_diff_min=warn_rel_diff,
-            abs_diff_min=warn_abs_diff,
-            direction=direction,
-        )
-        return is_hit, signed_pct, round(med, 4)
-
-    def combine_signals(
-        self,
-        *,
-        measured_value: float,
-        temporal_hit: bool,
-        temporal_baseline: float | None,
-        spatial_hit: bool,
-        spatial_baseline: float | None,
-        warn_rel_diff: float = 0.20,
-        crit_rel_diff: float = 0.35,
-        warn_abs_diff: float = 0.0,
-        crit_abs_diff: float = 0.0,
-        direction: str = "both",
-        threshold_label: str = "",
-        score_mode: str = "pct",
-    ) -> dict[str, Any]:
-        """Fuse temporal and spatial percentage/unit checks into a unified anomaly verdict."""
-        t_ok = False
-        t_pct = 0.0
-        t_abs = 0.0
-        if temporal_hit and temporal_baseline is not None:
-            t_ok, t_pct, t_abs = _meets_threshold(
-                measured_value,
-                temporal_baseline,
-                rel_diff_min=warn_rel_diff,
-                abs_diff_min=warn_abs_diff,
-                direction=direction,
-            )
-
-        s_ok = False
-        s_pct = 0.0
-        s_abs = 0.0
-        if spatial_hit and spatial_baseline is not None:
-            s_ok, s_pct, s_abs = _meets_threshold(
-                measured_value,
-                spatial_baseline,
-                rel_diff_min=warn_rel_diff,
-                abs_diff_min=warn_abs_diff,
-                direction=direction,
-            )
-
-        if not t_ok and not s_ok:
-            return {
-                "is_anomaly": False,
-                "severity": "normal",
-                "z_score": 0.0,
-                "method": "",
-                "baseline_value": temporal_baseline if temporal_baseline is not None else spatial_baseline,
-                "baseline_label": "İlçe Ortalaması",
-                "direction": "high",
-                "threshold_label": "",
-            }
-
-        # Choose the dominant baseline (the one with the larger practical deviation)
-        use_spatial = s_ok and (
-            not t_ok
-            or (abs(s_abs) > abs(t_abs) if score_mode == "abs" else abs(s_pct) > abs(t_pct))
-        )
-
-        same_dir = (t_pct * s_pct) > 0.0
-        if t_ok and s_ok and same_dir:
-            method = "İlçe + Londra Karşılaştırması (% Fark)"
-        elif use_spatial:
-            method = "Londra Geneli Karşılaştırma (32 Bölge)"
-        else:
-            method = "İlçe Ortalaması Karşılaştırması (% Fark)"
-
-        if use_spatial:
-            baseline_val = spatial_baseline
-            baseline_label = "Londra Medyanı"
-            signed_pct = s_pct
-        else:
-            baseline_val = temporal_baseline
-            baseline_label = "İlçe Ortalaması"
-            signed_pct = t_pct
-
-        assert baseline_val is not None
-        diff = measured_value - baseline_val
-        is_crit, _, _ = _meets_threshold(
-            measured_value,
-            baseline_val,
-            rel_diff_min=crit_rel_diff,
-            abs_diff_min=crit_abs_diff,
-            direction=direction,
-        )
-        severity = "critical" if is_crit else "warning"
-        dir_label = "high" if diff >= 0.0 else "low"
-        # Store numeric deviation magnitude (signed % or signed unit diff) for DB & sorting
+        scaled_val = value * display_scale
+        scaled_base = midhinge * display_scale
+        diff = scaled_val - scaled_base
+        denom = max(abs(scaled_base), 1e-6)
+        signed_pct = round((diff / denom) * 100.0, 1)
         score_val = round(diff, 1) if score_mode == "abs" else signed_pct
 
+        scale = float(display_scale)
+        iqr_stats = {
+            "q1": round(q1 * scale, 2),
+            "q3": round(q3 * scale, 2),
+            "iqr": round(raw_iqr * scale, 2),
+            "effective_iqr": round(eff_iqr * scale, 2),
+            "warn_low": round(warn_low * scale, 2),
+            "warn_high": round(warn_high * scale, 2),
+            "crit_low": round(crit_low * scale, 2),
+            "crit_high": round(crit_high * scale, 2),
+            "warn_multiplier": w_mult,
+            "crit_multiplier": c_mult,
+            "iqr_multiplier": round(iqr_distance, 2),
+            "direction": direction,
+        }
+
+        default_label = f"1.5×IQR Uyarı · 3.0×IQR Kritik"
         return {
             "is_anomaly": True,
             "severity": severity,
             "z_score": score_val,
-            "method": method,
-            "baseline_value": round(baseline_val, 2),
-            "baseline_label": baseline_label,
+            "method": "Çeyrekler Açıklığı (IQR)",
+            "baseline_value": round(scaled_base, 2),
+            "baseline_label": "IQR Normal Merkezi",
             "direction": dir_label,
-            "threshold_label": threshold_label,
+            "threshold_label": threshold_label or default_label,
+            "iqr_stats": iqr_stats,
         }
+
+
+IQRAnomalyDetector = AdaptiveAnomalyDetector

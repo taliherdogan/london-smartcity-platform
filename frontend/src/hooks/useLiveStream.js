@@ -6,7 +6,6 @@ export function useLiveStream(activeTab = 'live') {
   const [liveState, setLiveState] = useState(null)
   const [sources, setSources] = useState({})
   const [targetRate, setTargetRate] = useState(10)
-  const [activeAnomaly, setActiveAnomaly] = useState(null)
   const [todaySummary, setTodaySummary] = useState(null)
   const [connected, setConnected] = useState(false)
   const [browserOffline, setBrowserOffline] = useState(
@@ -17,7 +16,6 @@ export function useLiveStream(activeTab = 'live') {
 
   const wsRef = useRef(null)
   const reconnectTimer = useRef(null)
-  const anomalyRefreshTimerRef = useRef(null)
   const targetRateRef = useRef(10)
   targetRateRef.current = targetRate
   const reconnectDelayRef = useRef(2000)
@@ -55,7 +53,6 @@ export function useLiveStream(activeTab = 'live') {
       if (typeof s.internet_online === 'boolean') {
         setServerInternetOnline(s.internet_online)
       }
-      setActiveAnomaly(s.active_anomaly || null)
     } catch {
       // retry silently on next poll
     }
@@ -215,7 +212,6 @@ export function useLiveStream(activeTab = 'live') {
       clearInterval(metaTimer)
       clearInterval(todayTimer)
       clearTimeout(reconnectTimer.current)
-      clearTimeout(anomalyRefreshTimerRef.current)
       if (throttleTimerRef.current !== null) clearTimeout(throttleTimerRef.current)
       if (rafIdRef.current !== null) window.cancelAnimationFrame(rafIdRef.current)
       if (wsRef.current) wsRef.current.close()
@@ -242,35 +238,10 @@ export function useLiveStream(activeTab = 'live') {
     }
   }, [])
 
-  const injectAnomaly = useCallback(
-    async (domain, districtId = 'westminster') => {
-      setControlBusy(true)
-      try {
-        const res = await fetch('/api/control/anomaly', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ domain, district_id: districtId, duration_sec: 15 }),
-        })
-        if (res.ok) {
-          const data = await res.json()
-          setActiveAnomaly(data.anomaly)
-          clearTimeout(anomalyRefreshTimerRef.current)
-          anomalyRefreshTimerRef.current = setTimeout(() => fetchSources(), 16000)
-        }
-      } catch {
-        // non-fatal control error
-      } finally {
-        setControlBusy(false)
-      }
-    },
-    [fetchSources]
-  )
-
   return {
     liveState,
     sources,
     targetRate,
-    activeAnomaly,
     todaySummary,
     connected,
     isOffline,
@@ -278,6 +249,5 @@ export function useLiveStream(activeTab = 'live') {
     apisOffline,
     controlBusy,
     changeRate,
-    injectAnomaly,
   }
 }

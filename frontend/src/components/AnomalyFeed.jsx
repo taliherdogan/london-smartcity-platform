@@ -167,18 +167,9 @@ function getReadableMethodText(al) {
   if (al.domain === 'composite' || /çapraz|korelasyon/i.test(raw)) {
     return 'Birden fazla alanda eşzamanlı etki'
   }
-  if (!raw) return ''
-  if (/tfl|saatlik\s*akış/i.test(raw)) {
-    return 'Saatlik normal akışla karşılaştırıldı'
-  }
-  if (/ilçe\s*\+\s*londra/i.test(raw)) {
-    return 'İlçe ve Londra normaliyle karşılaştırıldı'
-  }
-  if (/londra\s*geneli|32\s*bölge|medyan/i.test(raw)) {
-    return 'Londra normaliyle karşılaştırıldı'
-  }
-  if (/ilçe\s*ortalaması|ewma|adaptif|z-?score|sapma|%\s*fark/i.test(raw)) {
-    return 'İlçe normaliyle karşılaştırıldı'
+  if (!raw) return 'Çeyrekler Açıklığı (IQR)'
+  if (/çeyrekler|iqr/i.test(raw)) {
+    return 'Çeyrekler Açıklığı (IQR) ile tespit edildi'
   }
   return raw
 }
@@ -186,20 +177,20 @@ function getReadableMethodText(al) {
 function getReadableThresholdInfo(al) {
   if (al.domain === 'traffic') {
     return {
-      warning: 'Hız %20 ve üzeri düşerse',
-      critical: 'Hız %35 ve üzeri düşerse',
+      warning: 'Q1 − 1.5×IQR altına düşerse',
+      critical: 'Q1 − 3.0×IQR altına düşerse',
     }
   }
   if (al.domain === 'air_quality') {
     return {
-      warning: 'Kirlilik %25 (+10 puan) artarsa',
-      critical: 'Kirlilik %50 (+20 puan) artarsa',
+      warning: 'Q3 + 1.5×IQR üzerine çıkarsa',
+      critical: 'Q3 + 3.0×IQR üzerine çıkarsa',
     }
   }
   if (al.domain === 'energy') {
     return {
-      warning: 'Tüketim %15 artar veya düşerse',
-      critical: 'Tüketim %30 artar veya düşerse',
+      warning: '1.5×IQR sınırını aşarsa',
+      critical: '3.0×IQR sınırını aşarsa',
     }
   }
   if (al.domain === 'weather') {
@@ -207,13 +198,13 @@ function getReadableThresholdInfo(al) {
       al.metric_label === 'Rüzgar Hızı' || al.unit === 'km/s' || al.unit === 'm/s'
     if (isWind) {
       return {
-        warning: 'Rüzgar %35 (+10 km/s) artarsa',
-        critical: 'Rüzgar %65 (+20 km/s) artarsa',
+        warning: 'Q3 + 1.5×IQR üzerine çıkarsa',
+        critical: 'Q3 + 3.0×IQR üzerine çıkarsa',
       }
     }
     return {
-      warning: 'Sıcaklık 3 °C artar veya düşerse',
-      critical: 'Sıcaklık 5,5 °C artar veya düşerse',
+      warning: '1.5×IQR sınırını aşarsa',
+      critical: '3.0×IQR sınırını aşarsa',
     }
   }
   if (al.domain === 'composite') {
@@ -250,12 +241,11 @@ function getMetricDisplayName(al) {
 
 function getReadableBaselineLabel(al) {
   const raw = (al.baseline_label || '').trim()
-  if (/medyan|londra/i.test(raw)) {
-    return 'Londra Normali'
-  }
   if (
     !raw ||
-    /ewma|adaptif|son 60 sn|son 1 dakika|beklenen normal|normal değer/i.test(raw)
+    /iqr|normal merkezi|ewma|adaptif|medyan|londra|son 60 sn|son 1 dakika|beklenen normal|normal değer/i.test(
+      raw
+    )
   ) {
     if (al.domain === 'traffic') return 'Normal Hız'
     if (al.domain === 'air_quality') return 'Normal Seviye'
@@ -827,7 +817,71 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                 </span>
               </div>
             )}
-            {thresholdInfo && (
+            {al.iqr_stats && (
+              <div className="mt-1 space-y-1.5 rounded-md bg-white/90 p-2 ring-1 ring-slate-200/80">
+                <div className="flex items-center justify-between gap-2 text-[9px] font-extrabold uppercase tracking-wide text-slate-500">
+                  <span>Çeyrekler Açıklığı (IQR)</span>
+                  {al.iqr_stats.iqr_multiplier != null && (
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[9px] font-bold text-slate-700">
+                      {Number(al.iqr_stats.iqr_multiplier).toFixed(2)}×IQR
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
+                  <div className="rounded bg-slate-50 px-1.5 py-1 text-center ring-1 ring-slate-200/60">
+                    <div className="text-[8px] font-sans font-bold text-slate-400">Q1 (%25)</div>
+                    <div className="font-bold text-slate-700">
+                      {formatCleanValue(al.iqr_stats.q1, al.domain)}
+                    </div>
+                  </div>
+                  <div className="rounded bg-slate-50 px-1.5 py-1 text-center ring-1 ring-slate-200/60">
+                    <div className="text-[8px] font-sans font-bold text-slate-400">Q3 (%75)</div>
+                    <div className="font-bold text-slate-700">
+                      {formatCleanValue(al.iqr_stats.q3, al.domain)}
+                    </div>
+                  </div>
+                  <div className="rounded bg-slate-50 px-1.5 py-1 text-center ring-1 ring-slate-200/60">
+                    <div className="text-[8px] font-sans font-bold text-slate-400">IQR</div>
+                    <div className="font-bold text-slate-700">
+                      {formatCleanValue(al.iqr_stats.effective_iqr ?? al.iqr_stats.iqr, al.domain)}
+                    </div>
+                  </div>
+                </div>
+                <div className="space-y-1 pt-0.5 text-[10px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 text-slate-500">
+                      <span className="rounded bg-amber-100 px-1 py-0.5 text-[9px] font-bold text-amber-800">
+                        Uyarı
+                      </span>
+                      <span>1.5×IQR:</span>
+                    </span>
+                    <span className="font-mono font-bold text-slate-700">
+                      {al.iqr_stats.direction === 'low'
+                        ? `< ${formatCleanValue(al.iqr_stats.warn_low, al.domain)} ${unit}`
+                        : al.iqr_stats.direction === 'high'
+                          ? `> ${formatCleanValue(al.iqr_stats.warn_high, al.domain)} ${unit}`
+                          : `${formatCleanValue(al.iqr_stats.warn_low, al.domain)} – ${formatCleanValue(al.iqr_stats.warn_high, al.domain)} ${unit}`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 text-slate-500">
+                      <span className="rounded bg-red-100 px-1 py-0.5 text-[9px] font-bold text-red-700">
+                        Kritik
+                      </span>
+                      <span>3.0×IQR:</span>
+                    </span>
+                    <span className="font-mono font-bold text-slate-700">
+                      {al.iqr_stats.direction === 'low'
+                        ? `< ${formatCleanValue(al.iqr_stats.crit_low, al.domain)} ${unit}`
+                        : al.iqr_stats.direction === 'high'
+                          ? `> ${formatCleanValue(al.iqr_stats.crit_high, al.domain)} ${unit}`
+                          : `${formatCleanValue(al.iqr_stats.crit_low, al.domain)} – ${formatCleanValue(al.iqr_stats.crit_high, al.domain)} ${unit}`}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+            {!al.iqr_stats && thresholdInfo && (
               <div className="flex items-start justify-between gap-2">
                 <span className="shrink-0 text-slate-400">Alarm Sınırları:</span>
                 {thresholdInfo.warning && thresholdInfo.critical ? (
@@ -859,7 +913,12 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
   )
 })
 
-function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, isOffline = false }) {
+function AnomalyFeed({
+  alerts = [],
+  alertSummary = null,
+  cumulativeAlerts = 0,
+  isOffline = false,
+}) {
   const [viewMode, setViewMode] = useState('active')
   const [onlyCritical, setOnlyCritical] = useState(false)
   const [domainFilter, setDomainFilter] = useState('all')
@@ -1050,9 +1109,10 @@ function AnomalyFeed({ alerts = [], alertSummary = null, cumulativeAlerts = 0, i
             <li className="flex items-start gap-1.5">
               <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-red-600" />
               <span>
-                <strong className="text-slate-800">Dinamik Normal &amp; Sapma Tespiti:</strong>{' '}
-                Her ilçe kendi geçmiş ortalamasına göre canlı olarak izlenir; anlık veri normalden
-                belirgin oranda saptığında Uyarı (Sarı) veya Kritik (Kırmızı) alarm oluşturulur.
+                <strong className="text-slate-800">Çeyrekler Açıklığı (IQR) Tespiti:</strong>{' '}
+                Her ilçe için geçmiş verilerden Q1 (%25), Q3 (%75) ve IQR = Q3 − Q1 hesaplanır.
+                Değer <strong>1.5×IQR</strong> sınırını aşarsa Uyarı (Sarı),{' '}
+                <strong>3.0×IQR</strong> sınırını aşarsa Kritik (Kırmızı) alarm oluşturulur.
               </span>
             </li>
             <li className="flex items-start gap-1.5">

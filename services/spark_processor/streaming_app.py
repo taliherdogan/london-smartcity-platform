@@ -477,7 +477,7 @@ def _format_statistical_message(
     method: str,
     affected_roads: list[str] | None = None,
     unit: str = "%",
-    comparison_phrase: str = "ilçe ortalamasına kıyasla",
+    comparison_phrase: str = "IQR normaline kıyasla",
 ) -> str:
     _ = method
     if unit == "°C":
@@ -504,62 +504,20 @@ def evaluate_statistical_anomaly(
     spatial_peers: dict[str, list[float]],
     is_injected: bool = False,
 ) -> dict[str, Any] | None:
-    """Evaluate a district-domain observation via district adaptive baseline + %/unit thresholds."""
+    """Evaluate a district-domain observation via Interquartile Range (IQR — Tukey Fences)."""
     _ = spatial_peers
+    _ = district_meta
     if domain == "traffic":
         has_tfl_disruption = float(secondary.get("district_disruptions") or 0.0) >= 1.0
-        t_hit, _, base_t = STATISTICAL_DETECTOR.evaluate_temporal(
+        verdict = STATISTICAL_DETECTOR.evaluate_iqr(
             (district_id, "traffic"),
             avg_val,
             is_injected=is_injected,
             freeze_baseline=has_tfl_disruption,
-            warn_rel_diff=0.20,
-            warn_abs_diff=3.0,
+            min_iqr=2.0,
             direction="low",
+            threshold_label="Q1 − 1.5×IQR Uyarı · Q1 − 3.0×IQR Kritik",
         )
-        verdict: dict[str, Any] = STATISTICAL_DETECTOR.combine_signals(
-            measured_value=avg_val,
-            temporal_hit=t_hit,
-            temporal_baseline=base_t,
-            spatial_hit=False,
-            spatial_baseline=None,
-            warn_rel_diff=0.20,
-            crit_rel_diff=0.35,
-            warn_abs_diff=3.0,
-            crit_abs_diff=5.0,
-            direction="low",
-            threshold_label="%20+ yavaşlama Uyarı · %35+ Kritik",
-        )
-        comparison_phrase = "ilçe ortalamasına kıyasla"
-
-        if has_tfl_disruption:
-            free_flow = float((district_meta or {}).get("free_flow_kmh") or 0.0)
-            if free_flow > 0.0:
-                expected_speed = round(free_flow * london_diurnal_traffic_factor(), 2)
-                exp_verdict = STATISTICAL_DETECTOR.combine_signals(
-                    measured_value=avg_val,
-                    temporal_hit=True,
-                    temporal_baseline=expected_speed,
-                    spatial_hit=False,
-                    spatial_baseline=None,
-                    warn_rel_diff=0.20,
-                    crit_rel_diff=0.35,
-                    warn_abs_diff=3.0,
-                    crit_abs_diff=5.0,
-                    direction="low",
-                    threshold_label="%20+ yavaşlama Uyarı · %35+ Kritik",
-                )
-                if exp_verdict["is_anomaly"] and (
-                    not verdict["is_anomaly"]
-                    or abs(float(exp_verdict["z_score"])) > abs(float(verdict["z_score"]))
-                ):
-                    verdict = {
-                        **exp_verdict,
-                        "method": "TfL Yol Gecikmesi + Saatlik Akış (% Fark)",
-                        "baseline_label": "Saatlik Normal Akış",
-                    }
-                    comparison_phrase = "saatlik normal akışa kıyasla"
-
         if not verdict["is_anomaly"]:
             return None
         roads = list(secondary.get("affected_roads") or [])
@@ -574,31 +532,18 @@ def evaluate_statistical_anomaly(
                 float(verdict["z_score"]),
                 str(verdict["method"]),
                 roads,
-                comparison_phrase=comparison_phrase,
+                comparison_phrase="normal hıza kıyasla",
             ),
         }
 
     if domain == "air_quality":
-        t_hit, _, base_t = STATISTICAL_DETECTOR.evaluate_temporal(
+        verdict = STATISTICAL_DETECTOR.evaluate_iqr(
             (district_id, "air_quality"),
             avg_val,
             is_injected=is_injected,
-            warn_rel_diff=0.25,
-            warn_abs_diff=10.0,
+            min_iqr=6.0,
             direction="high",
-        )
-        verdict = STATISTICAL_DETECTOR.combine_signals(
-            measured_value=avg_val,
-            temporal_hit=t_hit,
-            temporal_baseline=base_t,
-            spatial_hit=False,
-            spatial_baseline=None,
-            warn_rel_diff=0.25,
-            crit_rel_diff=0.50,
-            warn_abs_diff=10.0,
-            crit_abs_diff=20.0,
-            direction="high",
-            threshold_label="%25+ (+10 puan) Uyarı · %50+ (+20 puan) Kritik",
+            threshold_label="Q3 + 1.5×IQR Uyarı · Q3 + 3.0×IQR Kritik",
         )
         if not verdict["is_anomaly"]:
             return None
@@ -607,55 +552,32 @@ def evaluate_statistical_anomaly(
             "metric_label": "Hava Kalitesi",
             "unit": "puan",
             "value": round(avg_val, 1),
-            "message": _format_statistical_message("air_quality", "Hava Kalitesi", verdict["z_score"], verdict["method"]),
+            "message": _format_statistical_message(
+                "air_quality", "Hava Kalitesi", float(verdict["z_score"]), str(verdict["method"])
+            ),
         }
 
     if domain == "weather":
         avg_wind = float(secondary.get("wind_speed_ms") or 0.0)
         avg_wind_kmh = avg_wind * 3.6
-        wt_hit, _, wt_bt = STATISTICAL_DETECTOR.evaluate_temporal(
+        temp_verdict = STATISTICAL_DETECTOR.evaluate_iqr(
             (district_id, "weather"),
             avg_val,
             is_injected=is_injected,
-            warn_rel_diff=0.0,
-            warn_abs_diff=3.0,
+            min_iqr=1.5,
             direction="both",
-        )
-        temp_verdict = STATISTICAL_DETECTOR.combine_signals(
-            measured_value=avg_val,
-            temporal_hit=wt_hit,
-            temporal_baseline=wt_bt,
-            spatial_hit=False,
-            spatial_baseline=None,
-            warn_rel_diff=0.0,
-            crit_rel_diff=0.0,
-            warn_abs_diff=3.0,
-            crit_abs_diff=5.5,
-            direction="both",
-            threshold_label="±3.0 °C Uyarı · ±5.5 °C Kritik",
+            threshold_label="1.5×IQR Uyarı · 3.0×IQR Kritik",
             score_mode="abs",
         )
 
-        wind_t_hit, _, wind_bt = STATISTICAL_DETECTOR.evaluate_temporal(
+        wind_verdict = STATISTICAL_DETECTOR.evaluate_iqr(
             (district_id, "weather_wind"),
             avg_wind,
             is_injected=is_injected,
-            warn_rel_diff=0.35,
-            warn_abs_diff=10.0 / 3.6,
+            min_iqr=2.0,
             direction="high",
-        )
-        wind_verdict = STATISTICAL_DETECTOR.combine_signals(
-            measured_value=avg_wind_kmh,
-            temporal_hit=wind_t_hit,
-            temporal_baseline=(round(wind_bt * 3.6, 1) if wind_bt is not None else None),
-            spatial_hit=False,
-            spatial_baseline=None,
-            warn_rel_diff=0.35,
-            crit_rel_diff=0.65,
-            warn_abs_diff=10.0,
-            crit_abs_diff=20.0,
-            direction="high",
-            threshold_label="%35+ (+10 km/s) Uyarı · %65+ (+20 km/s) Kritik",
+            threshold_label="Q3 + 1.5×IQR Uyarı · Q3 + 3.0×IQR Kritik",
+            display_scale=3.6,
         )
 
         candidates = []
@@ -676,28 +598,24 @@ def evaluate_statistical_anomaly(
             "unit": unit,
             "value": measured,
             "message": _format_statistical_message(
-                "weather", metric_label, chosen["z_score"], chosen["method"], unit=("°C" if unit == "°C" else "%")
+                "weather",
+                metric_label,
+                float(chosen["z_score"]),
+                str(chosen["method"]),
+                unit=("°C" if unit == "°C" else "%"),
             ),
         }
 
     if domain == "energy":
-        t_hit, _, base_t = STATISTICAL_DETECTOR.evaluate_temporal(
+        ref_mw = float(secondary.get("expected_load_mw") or DISTRICT_ENERGY_BASE.get(district_id) or 100.0)
+        min_iqr_mw = max(5.0, round(ref_mw * 0.06, 2))
+        verdict = STATISTICAL_DETECTOR.evaluate_iqr(
             (district_id, "energy"),
             avg_val,
             is_injected=is_injected,
-            warn_rel_diff=0.15,
+            min_iqr=min_iqr_mw,
             direction="both",
-        )
-        verdict = STATISTICAL_DETECTOR.combine_signals(
-            measured_value=avg_val,
-            temporal_hit=t_hit,
-            temporal_baseline=base_t,
-            spatial_hit=False,
-            spatial_baseline=None,
-            warn_rel_diff=0.15,
-            crit_rel_diff=0.30,
-            direction="both",
-            threshold_label="±%15+ fark Uyarı · ±%30+ Kritik",
+            threshold_label="1.5×IQR Uyarı · 3.0×IQR Kritik",
         )
         if not verdict["is_anomaly"]:
             return None
@@ -706,7 +624,9 @@ def evaluate_statistical_anomaly(
             "metric_label": "Enerji Yükü",
             "unit": "MW",
             "value": round(avg_val),
-            "message": _format_statistical_message("energy", "Enerji Yükü", verdict["z_score"], verdict["method"]),
+            "message": _format_statistical_message(
+                "energy", "Enerji Yükü", float(verdict["z_score"]), str(verdict["method"])
+            ),
         }
 
     return None
@@ -1108,6 +1028,7 @@ def main() -> None:
                             "baseline_label": stat_hit["baseline_label"],
                             "direction": stat_hit["direction"],
                             "threshold_label": stat_hit["threshold_label"],
+                            "iqr_stats": stat_hit.get("iqr_stats"),
                             "message": stat_hit["message"],
                             "affected_roads": affected_roads,
                             "injected": is_injected,

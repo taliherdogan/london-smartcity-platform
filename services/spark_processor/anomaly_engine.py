@@ -95,11 +95,11 @@ class AnomalyEngine:
         feed_limit: int = FEED_LIMIT,
         deescalate_batches: int = DEFAULT_DEESCALATE_BATCHES,
     ) -> None:
-        self.deescalate_batches = max(1, int(deescalate_batches))
-        self.storm_threshold = max(2, int(storm_threshold))
-        self.resolve_grace_batches = max(1, int(resolve_grace_batches))
-        self.stale_timeout_sec = max(15.0, float(stale_timeout_sec))
-        self.feed_limit = max(5, int(feed_limit))
+        self.deescalate_batches = max(1, deescalate_batches)
+        self.storm_threshold = max(2, storm_threshold)
+        self.resolve_grace_batches = max(1, resolve_grace_batches)
+        self.stale_timeout_sec = max(15.0, stale_timeout_sec)
+        self.feed_limit = max(5, feed_limit)
 
         self.active_incidents: dict[str, dict[str, Any]] = {}
         self.resolved_history: deque[dict[str, Any]] = deque(maxlen=MAX_RESOLVED_HISTORY)
@@ -505,6 +505,7 @@ class AnomalyEngine:
                     "baseline_label": cand.get("baseline_label") or "Normal Değer",
                     "direction": direction,
                     "threshold_label": cand.get("threshold_label") or "",
+                    "iqr_stats": cand.get("iqr_stats"),
                     "message": cand.get("message") or "",
                     "injected": bool(cand.get("injected")),
                     "occurrence_count": 1,
@@ -549,13 +550,15 @@ class AnomalyEngine:
                 existing["_last_seen_epoch"] = now_epoch
                 existing["_normal_streak"] = 0
                 existing["occurrence_count"] = int(existing.get("occurrence_count", 1)) + 1
-                existing["duration_sec"] = max(0, int(round(now_epoch - float(existing["_started_epoch"]))))
+                existing["duration_sec"] = max(0, round(now_epoch - float(existing["_started_epoch"])))
                 existing["value"] = val
                 existing["z_score"] = round(z_val, 2)
                 existing["message"] = cand.get("message") or existing["message"]
                 if cand.get("affected_roads"):
                     existing["affected_roads"] = list(cand.get("affected_roads") or [])
                 existing["threshold_label"] = cand.get("threshold_label") or existing["threshold_label"]
+                if cand.get("iqr_stats") is not None:
+                    existing["iqr_stats"] = cand.get("iqr_stats")
                 existing["method"] = cand.get("method") or existing["method"]
                 existing["injected"] = bool(existing.get("injected") or cand.get("injected"))
 
@@ -640,7 +643,7 @@ class AnomalyEngine:
             inc["resolved_at"] = ts_iso
             inc["last_seen_at"] = ts_iso
             inc["timestamp"] = ts_iso
-            inc["duration_sec"] = max(1, int(round(now_epoch - float(inc.get("_started_epoch", now_epoch)))))
+            inc["duration_sec"] = max(1, round(now_epoch - float(inc.get("_started_epoch", now_epoch))))
             public_copy = _public_incident(inc)
             self.resolved_history.appendleft(public_copy)
             changed_alerts.append(public_copy)
