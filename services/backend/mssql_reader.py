@@ -15,7 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 try:
-    import pymssql
+    import pymssql  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - optional in slim unit-test environments
     pymssql = None  # type: ignore[assignment]
 
@@ -290,7 +290,7 @@ def query_saved_snapshots(
     if not is_mssql_enabled():
         return []
 
-    safe_limit = max(1, min(int(limit), 1000))
+    safe_limit = max(1, min(limit, 1000))
     clauses: list[str] = []
     params: list[Any] = []
 
@@ -392,7 +392,7 @@ def query_saved_alerts(
     if not is_mssql_enabled():
         return []
 
-    safe_limit = max(1, min(int(limit), 500))
+    safe_limit = max(1, min(limit, 500))
     clauses: list[str] = []
     params: list[Any] = []
     if domain:

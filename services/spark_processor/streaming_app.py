@@ -73,13 +73,14 @@ REDIS_LATEST_KEY = "smartcity:latest_state"
 REDIS_TIMESERIES_KEY = "smartcity:timeseries"
 REDIS_ALERTS_KEY = "smartcity:alerts"
 REDIS_RATE_KEY = "smartcity:control:rate"
+REDIS_ANOMALY_KEY = "smartcity:control:anomaly"
 REDIS_SOURCES_KEY = "smartcity:api_sources"
 REDIS_INFRA_SPARK_KEY = "smartcity:infra:spark"
 REDIS_STATE_SNAPSHOT_KEY = "smartcity:spark:state"
 RESET_STATE_ON_START = os.getenv("RESET_STATE_ON_START", "false").lower() in ("1", "true", "yes")
 
 LONDON_ENERGY_SHARE = 0.135
-SEVERITY_ORDER = {"normal": 0, "warning": 1, "critical": 2}
+SEVERITY_ORDER = {"normal": 0, "warning": 1}
 VALID_DOMAINS = {"traffic", "weather", "air_quality", "energy"}
 MAX_STATE_KEYS = 320
 
@@ -516,7 +517,7 @@ def evaluate_statistical_anomaly(
             freeze_baseline=has_tfl_disruption,
             min_iqr=2.0,
             direction="low",
-            threshold_label="Q1 − 1.5×IQR Uyarı · Q1 − 3.0×IQR Kritik",
+            threshold_label="Q1 − 1.5×IQR Uyarı",
         )
         if not verdict["is_anomaly"]:
             return None
@@ -543,7 +544,7 @@ def evaluate_statistical_anomaly(
             is_injected=is_injected,
             min_iqr=6.0,
             direction="high",
-            threshold_label="Q3 + 1.5×IQR Uyarı · Q3 + 3.0×IQR Kritik",
+            threshold_label="Q3 + 1.5×IQR Uyarı",
         )
         if not verdict["is_anomaly"]:
             return None
@@ -566,7 +567,7 @@ def evaluate_statistical_anomaly(
             is_injected=is_injected,
             min_iqr=1.5,
             direction="both",
-            threshold_label="1.5×IQR Uyarı · 3.0×IQR Kritik",
+            threshold_label="1.5×IQR Uyarı",
             score_mode="abs",
         )
 
@@ -576,7 +577,7 @@ def evaluate_statistical_anomaly(
             is_injected=is_injected,
             min_iqr=2.0,
             direction="high",
-            threshold_label="Q3 + 1.5×IQR Uyarı · Q3 + 3.0×IQR Kritik",
+            threshold_label="Q3 + 1.5×IQR Uyarı",
             display_scale=3.6,
         )
 
@@ -590,7 +591,7 @@ def evaluate_statistical_anomaly(
 
         metric_label, unit, measured, chosen = max(
             candidates,
-            key=lambda c: (1 if c[3]["severity"] == "critical" else 0, abs(float(c[3]["z_score"]))),
+            key=lambda c: abs(float(c[3]["z_score"])),
         )
         return {
             **chosen,
@@ -615,7 +616,7 @@ def evaluate_statistical_anomaly(
             is_injected=is_injected,
             min_iqr=min_iqr_mw,
             direction="both",
-            threshold_label="1.5×IQR Uyarı · 3.0×IQR Kritik",
+            threshold_label="1.5×IQR Uyarı",
         )
         if not verdict["is_anomaly"]:
             return None
@@ -938,6 +939,23 @@ def main() -> None:
             ts_iso = datetime.now(timezone.utc).isoformat()
             live_corridor_statuses = _get_live_corridor_statuses(r)
             spatial_peers = _build_spatial_peers(districts_by_id)
+            test_anomaly_active = False
+            test_duration_sec: float | None = None
+            test_id: str | None = None
+            try:
+                raw_anom = r.get(REDIS_ANOMALY_KEY)
+                if raw_anom:
+                    parsed_anom = json.loads(raw_anom)
+                    test_anomaly_active = float(parsed_anom.get("expires_at") or 0) > time.time()
+                    if test_anomaly_active:
+                        if parsed_anom.get("duration_sec"):
+                            test_duration_sec = float(parsed_anom["duration_sec"])
+                        if parsed_anom.get("test_id"):
+                            test_id = str(parsed_anom["test_id"])
+            except Exception:
+                test_anomaly_active = False
+                test_duration_sec = None
+                test_id = None
 
             for row in district_rows:
                 did = row["district_id"]
@@ -996,14 +1014,18 @@ def main() -> None:
                     "london_total_mw": avg_london_mw,
                 }
 
-                stat_hit = evaluate_statistical_anomaly(
-                    domain=dom,
-                    district_id=did,
-                    avg_val=avg_val,
-                    secondary=sec_check,
-                    district_meta=dmeta_row,
-                    spatial_peers=spatial_peers,
-                    is_injected=is_injected,
+                stat_hit = (
+                    None
+                    if (is_injected and not test_anomaly_active)
+                    else evaluate_statistical_anomaly(
+                        domain=dom,
+                        district_id=did,
+                        avg_val=avg_val,
+                        secondary=sec_check,
+                        district_meta=dmeta_row,
+                        spatial_peers=spatial_peers,
+                        is_injected=is_injected,
+                    )
                 )
 
                 if stat_hit is not None:
@@ -1035,7 +1057,19 @@ def main() -> None:
                         }
                     )
 
-            engine_res = ANOMALY_ENGINE.process_batch_hits(raw_hits, observed_keys, ts_iso)
+            engine_res = ANOMALY_ENGINE.process_batch_hits(
+                raw_hits,
+                observed_keys,
+                ts_iso,
+                test_anomaly_active=test_anomaly_active,
+                test_duration_sec=test_duration_sec,
+                test_id=test_id,
+            )
+            if engine_res.get("test_expired"):
+                try:
+                    r.delete(REDIS_ANOMALY_KEY)
+                except Exception:
+                    pass
             CUMULATIVE_ALERTS += int(engine_res["opened_count"])
             new_alerts: list[dict[str, Any]] = engine_res["changed_alerts"]
             feed_alerts: list[dict[str, Any]] = engine_res["feed_alerts"]

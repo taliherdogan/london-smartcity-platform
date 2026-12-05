@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from contextlib import asynccontextmanager
@@ -186,7 +187,7 @@ async def _clear_history_cache() -> int:
         async for key in redis_client.scan_iter(match=f"{REDIS_HISTORY_CACHE_PREFIX}*"):
             keys.append(key)
         if keys:
-            cleared = int(await redis_client.delete(*keys))
+            cleared = await redis_client.delete(*keys)
     except Exception as exc:
         logger.debug("Non-fatal Redis history cache clear warning: %s", exc)
     return cleared
@@ -211,6 +212,7 @@ async def auto_backfill_loop() -> None:
             source_mode="auto",
             include_districts=True,
             trigger="startup",
+            http_client=history_http_client,
         )
         if res.get("total_rows_inserted", 0) > 0:
             await _clear_history_cache()
@@ -297,10 +299,16 @@ async def lifespan(_app: FastAPI):
         task.cancel()
     if bg_tasks:
         await asyncio.gather(*bg_tasks, return_exceptions=True)
-    if history_http_client:
+    if history_http_client is not None:
         await history_http_client.aclose()
-    if redis_client:
+        history_http_client = None
+    if redis_client is not None:
         await redis_client.aclose()
+        redis_client = None
+    await pool.aclose()
+    pubsub_task = None
+    broadcaster_task = None
+    backfill_task = None
 
 
 app = FastAPI(
@@ -340,6 +348,7 @@ class AnomalyFactor(BaseModel):
     domain: str = Field(..., pattern="^(traffic|weather|air_quality|energy)$")
     severity: str | None = Field(default=None, pattern="^(warning|critical)$")
     subtype: str = Field(default="default", pattern="^(default|low|high|wind|heat|cold)$")
+    value: float | None = Field(default=None, description="Optional explicit metric value to inject")
 
 
 class AnomalyRequest(BaseModel):
@@ -371,12 +380,35 @@ def _require_redis() -> aioredis.Redis:
     return redis_client
 
 
+def _safe_json_loads(raw: Any, default: Any = None) -> Any:
+    if not raw:
+        return default
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        return json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        logger.warning("Ignoring malformed JSON payload in Redis: %s", exc)
+        return default
+
+
+def _safe_int(raw: Any, default: int = 10) -> int:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
 @app.get("/api/health")
 async def health() -> JSONResponse:
     redis_ok = False
     if redis_client:
         try:
-            redis_ok = bool(await redis_client.ping())
+            redis_ok = await redis_client.ping()
         except Exception:
             redis_ok = False
     body = {
@@ -393,19 +425,24 @@ async def system_status() -> dict[str, Any]:
     """Live infrastructure health & resource telemetry across Redis, Spark, Generator, and Backend."""
     r = _require_redis()
     try:
-        mem_info, raw_spark, raw_gen, mssql_info = await asyncio.gather(
+        mem_info, raw_spark, raw_gen = await asyncio.gather(
             r.info("memory"),
             r.get(REDIS_INFRA_SPARK_KEY),
             r.get(REDIS_INFRA_GEN_KEY),
-            asyncio.to_thread(get_storage_summary),
         )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Redis unavailable: {exc}") from exc
 
+    try:
+        mssql_info = await asyncio.to_thread(get_storage_summary)
+    except Exception as exc:
+        logger.warning("MSSQL storage summary check failed: %s", exc)
+        mssql_info = {"enabled": True, "healthy": False, "error": str(exc)}
+
     used_mb = round(float(mem_info.get("used_memory", 0)) / (1024 * 1024), 2)
     max_mb = round(float(mem_info.get("maxmemory", 0)) / (1024 * 1024), 2)
-    spark_info = json.loads(raw_spark) if raw_spark else None
-    gen_info = json.loads(raw_gen) if raw_gen else None
+    spark_info = _safe_json_loads(raw_spark)
+    gen_info = _safe_json_loads(raw_gen)
 
     overall = "healthy"
     if spark_info and spark_info.get("status") == "backpressure":
@@ -447,12 +484,12 @@ async def get_sources() -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Redis unavailable: {exc}") from exc
 
-    sources = json.loads(raw) if raw else {}
-    rate = int(raw_rate or 10)
-    active_anom = json.loads(raw_anom) if raw_anom else None
+    sources = _safe_json_loads(raw, {})
+    rate = _safe_int(raw_rate, 10)
+    active_anom = _safe_json_loads(raw_anom)
     if active_anom and active_anom.get("expires_at", 0) <= time.time():
         active_anom = None
-    inet_info = json.loads(raw_inet) if raw_inet else None
+    inet_info = _safe_json_loads(raw_inet)
     internet_online = True if inet_info is None else bool(inet_info.get("online", True))
     return {
         "city": "London, United Kingdom",
@@ -477,12 +514,12 @@ async def get_latest_state() -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Redis unavailable: {exc}") from exc
 
-    inet_info = json.loads(raw_inet) if raw_inet else None
+    inet_info = _safe_json_loads(raw_inet)
     internet_online = True if inet_info is None else bool(inet_info.get("online", True))
     return {
-        "state": json.loads(raw_state) if raw_state else None,
-        "sources": json.loads(raw_sources) if raw_sources else {},
-        "target_rate": int(raw_rate or 10),
+        "state": _safe_json_loads(raw_state),
+        "sources": _safe_json_loads(raw_sources, {}),
+        "target_rate": _safe_int(raw_rate, 10),
         "internet_online": internet_online,
     }
 
@@ -507,7 +544,7 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
     r = _require_redis()
     valid_ids = _valid_district_ids()
 
-    normalized_factors: list[dict[str, str]] = []
+    normalized_factors: list[dict[str, Any]] = []
     seen_domains: set[str] = set()
     if req.factors:
         for f in req.factors:
@@ -521,13 +558,20 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
                 )
             seen_domains.add(f.domain)
             eff_subtype = DEFAULT_FACTOR_SUBTYPES[f.domain] if f.subtype == "default" else f.subtype
-            normalized_factors.append(
-                {
-                    "domain": f.domain,
-                    "severity": f.severity or req.severity,
-                    "subtype": eff_subtype,
-                }
-            )
+            factor_entry: dict[str, Any] = {
+                "domain": f.domain,
+                "severity": f.severity or req.severity,
+                "subtype": eff_subtype,
+            }
+            if f.value is not None:
+                val = f.value
+                if not math.isfinite(val):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Invalid non-finite value for domain '{f.domain}'",
+                    )
+                factor_entry["value"] = val
+            normalized_factors.append(factor_entry)
     elif req.domains:
         for dom in req.domains:
             if dom not in VALID_ANOMALY_DOMAINS:
@@ -554,7 +598,7 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="At least one domain or factor is required")
 
     if req.district_ids:
-        raw_dids = [str(d).strip() for d in req.district_ids if str(d).strip()]
+        raw_dids = [d.strip() for d in req.district_ids if d.strip()]
         if not raw_dids:
             raw_dids = ["westminster"]
         if "all" in raw_dids:
@@ -580,6 +624,7 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
     severities = {f["severity"] for f in normalized_factors}
     overall_severity = "critical" if "critical" in severities else "warning"
     payload = {
+        "test_id": f"t-{int(time.time() * 1000)}",
         "domain": domains[0] if len(domains) == 1 else "multi",
         "domains": domains,
         "factors": normalized_factors,
@@ -587,11 +632,11 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
         "district_ids": normalized_district_ids,
         "severity": overall_severity,
         "scenario_name": (req.scenario_name or "").strip() or None,
-        "expires_at": time.time() + req.duration_sec,
+        "expires_at": time.time() + req.duration_sec + 4.0,
         "duration_sec": req.duration_sec,
     }
     try:
-        await r.set(REDIS_ANOMALY_KEY, json.dumps(payload), ex=req.duration_sec + 5)
+        await r.set(REDIS_ANOMALY_KEY, json.dumps(payload), ex=req.duration_sec + 12)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Redis unavailable: {exc}") from exc
     logger.info(
@@ -609,7 +654,7 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
 async def stop_anomaly() -> dict[str, Any]:
     r = _require_redis()
     try:
-        deleted = int(await r.delete(REDIS_ANOMALY_KEY))
+        deleted = await r.delete(REDIS_ANOMALY_KEY)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Redis unavailable: {exc}") from exc
     logger.info("Stopped active test anomaly (deleted=%d)", deleted)
@@ -788,6 +833,7 @@ async def trigger_storage_backfill(req: BackfillRequest | None = None) -> dict[s
             include_districts=body.include_districts,
             allow_traffic_model=body.allow_traffic_model,
             trigger="manual",
+            http_client=history_http_client,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -811,7 +857,9 @@ async def websocket_live(ws: WebSocket) -> None:
         if redis_client:
             try:
                 latest = await redis_client.get(REDIS_LATEST_KEY)
-                if latest:
+                if isinstance(latest, (bytes, bytearray)):
+                    latest = latest.decode("utf-8", errors="replace")
+                if isinstance(latest, str) and latest:
                     await manager.send_personal(ws, latest)
             except Exception:
                 pass

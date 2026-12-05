@@ -255,8 +255,8 @@ def _match_injected_factor(
     anomaly: dict[str, Any] | None,
     domain: str,
     district_id: str,
-) -> dict[str, str] | None:
-    """Return matching injected factor {domain, severity, subtype} for (domain, district_id), or None."""
+) -> dict[str, Any] | None:
+    """Return matching injected factor {domain, severity, subtype, value?} for (domain, district_id), or None."""
     if not anomaly:
         return None
 
@@ -273,21 +273,27 @@ def _match_injected_factor(
     if isinstance(factors, list) and factors:
         for f in factors:
             if isinstance(f, dict) and f.get("domain") == domain:
+                raw_val = f.get("value")
+                try:
+                    parsed_val = float(raw_val) if raw_val is not None else None
+                except (TypeError, ValueError):
+                    parsed_val = None
                 return {
                     "domain": domain,
                     "severity": str(f.get("severity") or default_sev),
                     "subtype": str(f.get("subtype") or "default"),
+                    "value": parsed_val,
                 }
         return None
 
     domains = anomaly.get("domains")
     if isinstance(domains, list) and domains:
         if domain in domains:
-            return {"domain": domain, "severity": default_sev, "subtype": "default"}
+            return {"domain": domain, "severity": default_sev, "subtype": "default", "value": None}
         return None
 
     if anomaly.get("domain") == domain:
-        return {"domain": domain, "severity": default_sev, "subtype": "default"}
+        return {"domain": domain, "severity": default_sev, "subtype": "default", "value": None}
     return None
 
 
@@ -311,8 +317,9 @@ def build_event(
 
     matched_factor = _match_injected_factor(anomaly, domain, did)
     is_injected = matched_factor is not None
-    injected_severity = matched_factor["severity"] if matched_factor else "critical"
-    injected_subtype = matched_factor["subtype"] if matched_factor else "default"
+    injected_severity = str(matched_factor["severity"]) if matched_factor else "critical"
+    injected_subtype = str(matched_factor["subtype"]) if matched_factor else "default"
+    injected_value: float | None = matched_factor.get("value") if matched_factor else None
 
     if domain == "traffic":
         tfl_mult, dist_disrupted = tfl_cache.get(did, (1.0, 0))
@@ -326,14 +333,21 @@ def build_event(
             base_vol * (1.15 - (free_flow / 120.0) + dist_disrupted * 0.22) + random.gauss(0, 3.0),
         )
         if is_injected:
-            if injected_severity == "warning":
+            if injected_value is not None:
+                speed = max(1.0, min(120.0, injected_value))
+                if speed < base_speed:
+                    vol = max(vol * 1.5, 110.0)
+            elif injected_severity == "warning":
                 speed = max(6.0, base_speed - random.uniform(4.2, 5.2))
                 vol = max(vol * 1.35, 95.0)
             else:
                 speed = random.uniform(4.5, 9.5)
                 vol = max(vol * 1.85, 130.0)
 
-        speed = round(max(3.5, min(free_flow * 1.12, speed)), 2)
+        if is_injected and injected_value is not None:
+            speed = round(max(1.0, min(120.0, speed)), 2)
+        else:
+            speed = round(max(3.5, min(free_flow * 1.12, speed)), 2)
         congestion = round(max(6.0, min(96.0, (1.0 - speed / (free_flow * 1.05)) * 100.0)), 1)
         metric_name = "avg_speed_kmh"
         value = speed
@@ -363,7 +377,15 @@ def build_event(
         humidity = max(20.0, min(100.0, base_hum + random.gauss(0, 0.5)))
         precip = max(0.0, base_precip + (max(0.0, random.gauss(0, 0.02)) if base_precip > 0 else 0.0))
         if is_injected:
-            if injected_subtype == "heat":
+            if injected_value is not None:
+                if injected_subtype in ("heat", "cold"):
+                    temp = max(-30.0, min(55.0, injected_value))
+                else:
+                    # User enters wind speed in km/h; convert to m/s for internal metric
+                    wind = max(0.0, min(60.0, injected_value / 3.6))
+                    if injected_value >= 40.0:
+                        precip = max(precip, round(random.uniform(3.5, 8.0), 2))
+            elif injected_subtype == "heat":
                 if injected_severity == "warning":
                     temp = base_temp + random.uniform(3.0, 4.0)
                 else:
@@ -412,7 +434,12 @@ def build_event(
         no2 = max(1.0, base_no2 + random.gauss(0, 0.5))
         ozone = max(2.0, base_ozone + random.gauss(0, 0.8))
         if is_injected:
-            if injected_severity == "warning":
+            if injected_value is not None:
+                aqi = max(1.0, min(500.0, injected_value))
+                scale_f = max(1.0, aqi / max(base_aqi, 15.0))
+                pm25 = max(pm25 * scale_f, aqi * 0.45)
+                pm10 = max(pm10 * scale_f, aqi * 0.9)
+            elif injected_severity == "warning":
                 aqi = base_aqi + random.uniform(11.0, 15.0)
                 pm25 = max(pm25 * 1.45, 28.0)
                 pm10 = max(pm10 * 1.45, 55.0)
@@ -451,7 +478,9 @@ def build_event(
         )
         carbon_gco2 = max(12.0, float(base["secondary"].get("carbon_intensity_gco2", 185.0)) + random.gauss(0, 1.5))
         if is_injected:
-            if injected_subtype == "low":
+            if injected_value is not None:
+                load = max(1.0, min(2000.0, injected_value))
+            elif injected_subtype == "low":
                 if injected_severity == "warning":
                     load = district_mw * random.uniform(0.85, 0.88)
                 else:
@@ -463,7 +492,10 @@ def build_event(
                     load = district_mw * random.uniform(1.38, 1.58)
 
         metric_name = "district_load_mw"
-        value = round(max(MIN_DISTRICT_LOAD_MW, load), 2)
+        if is_injected and injected_value is not None:
+            value = round(max(1.0, load), 2)
+        else:
+            value = round(max(MIN_DISTRICT_LOAD_MW, load), 2)
         unit = "MW"
         secondary = {
             "national_load_mw": round(national_mw, 1),
@@ -552,12 +584,15 @@ def main() -> None:
 
     domains = ("traffic", "weather", "air_quality", "energy")
     num_domains = len(domains)
+    districts_by_id = {d["district_id"]: d for d in districts}
     ticks_per_sec = 10
     tick_duration = 1.0 / ticks_per_sec
     current_rate = max(10, min(MAX_EVENT_RATE, DEFAULT_RATE))
     rate_carry = 0.0
     next_seq = 0
     last_control_check = 0.0
+    last_anomaly_burst = 0.0
+    last_anomaly_sig = ""
     total_sent = 0
     window_sent = 0
     dropped_events = 0
@@ -577,7 +612,7 @@ def main() -> None:
             tick_start = time.monotonic()
             _touch_health()
 
-            if tick_start - last_control_check >= 0.5:
+            if tick_start - last_control_check >= 0.25:
                 last_control_check = tick_start
                 try:
                     raw_rate = r.get(REDIS_RATE_KEY)
@@ -588,11 +623,16 @@ def main() -> None:
                         parsed = json.loads(raw_anom)
                         if parsed.get("expires_at", 0) > time.time():
                             active_anomaly = parsed
+                            if raw_anom != last_anomaly_sig:
+                                last_anomaly_sig = raw_anom
+                                last_anomaly_burst = 0.0
                         else:
                             active_anomaly = None
+                            last_anomaly_sig = ""
                             r.delete(REDIS_ANOMALY_KEY)
                     else:
                         active_anomaly = None
+                        last_anomaly_sig = ""
                 except Exception as exc:
                     logger.debug("Control poll warning: %s", exc)
 
@@ -668,6 +708,47 @@ def main() -> None:
             sent_this_tick = 0
             sensor_stride = num_domains * num_districts
             tick_deadline = tick_start + 0.45
+
+            # Immediately & periodically emit targeted events for active test anomaly so Spark detects
+            # all selected domains within ~1s even at low stream rates (e.g. 10 ev/s).
+            if active_anomaly and (tick_start - last_anomaly_burst >= 1.0):
+                last_anomaly_burst = tick_start
+                raw_dids = active_anomaly.get("district_ids") or [active_anomaly.get("district_id")]
+                target_dids = [
+                    d for d in raw_dids if isinstance(d, str) and d != "all" and d in districts_by_id
+                ]
+                target_doms = [
+                    d for d in (active_anomaly.get("domains") or [active_anomaly.get("domain")])
+                    if isinstance(d, str) and d in TOPICS
+                ]
+                for tdid in target_dids[:6]:
+                    tdist = districts_by_id[tdid]
+                    for tdom in target_doms:
+                        seq = next_seq
+                        next_seq += 1
+                        tevt = build_event(
+                            seq=seq,
+                            domain=tdom,
+                            district=tdist,
+                            baselines=baselines_snapshot,
+                            anomaly=active_anomaly,
+                            now_ms=now_ms,
+                            now_iso=now_iso,
+                            diurnal=diurnal,
+                            tfl_cache=tfl_cache,
+                            energy_load_cache=energy_load_cache,
+                            sensor_stride=sensor_stride,
+                        )
+                        try:
+                            producer.produce(
+                                topic=TOPICS[tdom],
+                                key=tdist["_key_bytes"],
+                                value=_dumps_bytes(tevt),
+                            )
+                            sent_this_tick += 1
+                        except BufferError:
+                            producer.poll(0.01)
+
             for i in range(events_this_tick):
                 if stop_event.is_set():
                     break

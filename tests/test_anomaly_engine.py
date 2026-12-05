@@ -61,9 +61,9 @@ def test_incident_lifecycle_open_update_escalate_and_autoresolve() -> None:
     assert inc["occurrence_count"] == 1
     alert_id = inc["alert_id"]
 
-    # Batch 2: Continues and escalates to critical with a more extreme low peak
+    # Batch 2: Continues with a more extreme low peak (severity remains warning)
     r2 = engine.process_batch_hits(
-        [_hit("westminster", "traffic", severity="critical", value=9.2, z_score=-5.1)],
+        [_hit("westminster", "traffic", severity="warning", value=9.2, z_score=-5.1)],
         {("westminster", "traffic")},
         "2026-11-29T10:00:10+00:00",
     )
@@ -72,7 +72,7 @@ def test_incident_lifecycle_open_update_escalate_and_autoresolve() -> None:
     inc2 = r2["feed_alerts"][0]
     assert inc2["alert_id"] == alert_id
     assert inc2["status"] == "active"
-    assert inc2["severity"] == "critical"
+    assert inc2["severity"] == "warning"
     assert inc2["peak_value"] == 9.2
     assert inc2["duration_sec"] == 10
     assert inc2["occurrence_count"] == 2
@@ -126,8 +126,9 @@ def test_multi_district_alerts_kept_individual() -> None:
     assert res["alert_summary"]["active_total"] == 5
     assert res["alert_summary"]["active_grouped"] == 0
     assert all(not al["is_grouped"] for al in res["feed_alerts"])
-    assert res["feed_alerts"][0]["district_id"] == "westminster"
-    assert res["feed_alerts"][0]["severity"] == "critical"
+    assert all(al["severity"] == "warning" for al in res["feed_alerts"])
+    assert res["alert_summary"]["active_critical"] == 0
+    assert res["alert_summary"]["active_warning"] == 5
 
 
 def test_cross_domain_composite_correlations() -> None:
@@ -148,7 +149,7 @@ def test_cross_domain_composite_correlations() -> None:
     comp = composites[0]
     assert comp["correlation_rule"] == "weather_traffic"
     assert set(comp["related_domains"]) == {"weather", "traffic"}
-    assert comp["severity"] == "critical"
+    assert comp["severity"] == "warning"
     assert res["alert_summary"]["active_composite"] == 1
 
 
@@ -178,14 +179,14 @@ def test_export_and_restore_state_preserves_active_incidents() -> None:
     assert inc["duration_sec"] == 6
 
 
-def test_severity_deescalates_when_condition_improves() -> None:
+def test_legacy_critical_severity_normalized_to_warning() -> None:
     engine = AnomalyEngine(deescalate_batches=3)
     key = {('westminster', 'traffic')}
-    engine.process_batch_hits([_hit('westminster', 'traffic', severity='critical', value=9.2, z_score=-5.1)], key, '2026-11-29T10:00:00+00:00')
-    for i in range(1, 3):
-        r = engine.process_batch_hits([_hit('westminster', 'traffic', severity='warning', value=14.0, z_score=-3.5)], key, f'2026-11-29T10:00:{i:02d}+00:00')
-        assert r['feed_alerts'][0]['severity'] == 'critical'
-    r = engine.process_batch_hits([_hit('westminster', 'traffic', severity='warning', value=14.0, z_score=-3.5)], key, '2026-11-29T10:00:03+00:00')
+    r = engine.process_batch_hits(
+        [_hit('westminster', 'traffic', severity='critical', value=9.2, z_score=-5.1)],
+        key,
+        '2026-11-29T10:00:00+00:00',
+    )
     inc = r['feed_alerts'][0]
     assert inc['severity'] == 'warning'
     assert inc['peak_value'] == 9.2
@@ -316,5 +317,92 @@ def test_alert_summary_counts_all_active_beyond_feed_limit_and_direction_guards_
         "2026-11-29T12:05:00+00:00",
     )
     assert not any(a["domain"] == "composite" for a in res2["feed_alerts"])
+
+
+def test_expired_test_anomalies_are_deleted_completely() -> None:
+    engine = AnomalyEngine(resolve_grace_batches=3)
+    # Real anomaly + injected multi-domain test anomaly
+    r1 = engine.process_batch_hits(
+        [
+            _hit("camden", "energy", value=320.0, direction="high", injected=False),
+            _hit("westminster", "traffic", value=8.0, direction="low", injected=True),
+            _hit("westminster", "weather", value=75.0, direction="high", unit="km/s", metric_label="Rüzgar Hızı", injected=True),
+        ],
+        {("camden", "energy"), ("westminster", "traffic"), ("westminster", "weather")},
+        "2026-12-04T12:00:00+00:00",
+        test_anomaly_active=True,
+    )
+    assert r1["alert_summary"]["active_total"] == 4  # camden energy + westminster traffic, weather, composite
+
+    # Test duration expires -> test_anomaly_active=False -> all injected cards deleted immediately (not even in resolved_history)
+    r2 = engine.process_batch_hits(
+        [_hit("camden", "energy", value=325.0, direction="high", injected=False)],
+        {("camden", "energy"), ("westminster", "traffic"), ("westminster", "weather")},
+        "2026-12-04T12:00:22+00:00",
+        test_anomaly_active=False,
+    )
+    assert len(r2["feed_alerts"]) == 1
+    assert r2["feed_alerts"][0]["district_id"] == "camden"
+    assert len(engine.resolved_history) == 0
+    assert r2["alert_summary"]["active_total"] == 1
+
+
+def test_test_duration_not_shortened_by_preexisting_real_anomaly() -> None:
+    engine = AnomalyEngine(resolve_grace_batches=3)
+
+    # Pre-existing REAL anomaly in Westminster traffic 2 minutes earlier
+    engine.process_batch_hits(
+        [_hit("westminster", "traffic", value=14.0, direction="low", injected=False)],
+        {("westminster", "traffic")},
+        "2026-12-04T12:00:00+00:00",
+        test_anomaly_active=False,
+    )
+
+    # At 12:02:00, user triggers a 15-second test for Westminster traffic + weather
+    r_start = engine.process_batch_hits(
+        [
+            _hit("westminster", "traffic", value=8.0, direction="low", injected=True),
+            _hit("westminster", "weather", value=75.0, direction="high", unit="km/s", metric_label="Rüzgar Hızı", injected=True),
+        ],
+        {("westminster", "traffic"), ("westminster", "weather")},
+        "2026-12-04T12:02:00+00:00",
+        test_anomaly_active=True,
+        test_duration_sec=15.0,
+        test_id="t-1",
+    )
+    assert r_start["test_expired"] is False
+    assert r_start["alert_summary"]["active_total"] == 3  # traffic (real), weather (test), composite (test)
+
+    # At 12:02:09 (9s < 15s), test cards MUST remain active
+    r_mid = engine.process_batch_hits(
+        [
+            _hit("westminster", "traffic", value=8.0, direction="low", injected=True),
+            _hit("westminster", "weather", value=75.0, direction="high", unit="km/s", metric_label="Rüzgar Hızı", injected=True),
+        ],
+        {("westminster", "traffic"), ("westminster", "weather")},
+        "2026-12-04T12:02:09+00:00",
+        test_anomaly_active=True,
+        test_duration_sec=15.0,
+        test_id="t-1",
+    )
+    assert r_mid["test_expired"] is False
+    assert r_mid["alert_summary"]["active_total"] == 3
+
+    # At 12:02:15 (15s elapsed), test expires and ONLY test cards are removed
+    r_end = engine.process_batch_hits(
+        [
+            _hit("westminster", "traffic", value=8.0, direction="low", injected=True),
+            _hit("westminster", "weather", value=75.0, direction="high", unit="km/s", metric_label="Rüzgar Hızı", injected=True),
+        ],
+        {("westminster", "traffic"), ("westminster", "weather")},
+        "2026-12-04T12:02:15+00:00",
+        test_anomaly_active=True,
+        test_duration_sec=15.0,
+        test_id="t-1",
+    )
+    assert r_end["test_expired"] is True
+    assert r_end["alert_summary"]["active_total"] == 1
+    assert r_end["feed_alerts"][0]["domain"] == "traffic"
+    assert r_end["feed_alerts"][0]["injected"] is False
 
 

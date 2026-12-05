@@ -171,6 +171,7 @@ export default function App() {
                   alerts={liveState?.alerts}
                   alertSummary={liveState?.alert_summary}
                   cumulativeAlerts={perf.cumulative_alerts}
+                  districts={liveState?.districts}
                   isOffline={isOffline}
                 />
               </div>

@@ -306,6 +306,66 @@ def test_generator_multifactor_and_subtype_injection() -> None:
     assert other_evt["is_injected_anomaly"] is False
 
 
+def test_custom_value_anomaly_injection_api_and_producer(fake_redis: _FakeAsyncRedis) -> None:
+    resp = _request(
+        "POST",
+        "/api/control/anomaly",
+        json={
+            "district_id": "westminster",
+            "duration_sec": 20,
+            "severity": "warning",
+            "factors": [
+                {"domain": "traffic", "severity": "warning", "subtype": "low", "value": 8.0},
+                {"domain": "weather", "severity": "warning", "subtype": "wind", "value": 72.0},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    payload = resp.json()["anomaly"]
+    assert payload["factors"][0]["value"] == 8.0
+    assert payload["factors"][1]["value"] == 72.0
+
+    sys.path.insert(0, str(ROOT / "services" / "generator"))
+    import producer as gen_producer
+
+    baselines = gen_producer.default_baselines()
+    district = {
+        "district_id": "westminster",
+        "_short_id": "WES",
+        "free_flow_kmh": 30.0,
+        "energy_weight": 0.05,
+    }
+    t_evt = gen_producer.build_event(
+        seq=10,
+        domain="traffic",
+        district=district,
+        baselines=baselines,
+        anomaly=payload,
+        now_ms=1700000000000,
+        now_iso="2026-12-04T12:00:00+00:00",
+        diurnal=0.8,
+        tfl_cache={"westminster": (1.0, 0)},
+        energy_load_cache={"westminster": 200.0},
+    )
+    assert t_evt["is_injected_anomaly"] is True
+    assert t_evt["value"] == 8.0
+
+    w_evt = gen_producer.build_event(
+        seq=11,
+        domain="weather",
+        district=district,
+        baselines=baselines,
+        anomaly=payload,
+        now_ms=1700000000000,
+        now_iso="2026-12-04T12:00:00+00:00",
+        diurnal=0.8,
+        tfl_cache={"westminster": (1.0, 0)},
+        energy_load_cache={"westminster": 200.0},
+    )
+    assert w_evt["is_injected_anomaly"] is True
+    assert w_evt["secondary_metrics"]["wind_speed_ms"] == 20.0
+
+
 def test_storage_snapshots_rejects_inverted_date_range(fake_redis: _FakeAsyncRedis) -> None:
     resp = _request("GET", "/api/storage/snapshots?start_date=2026-11-28&end_date=2026-11-20")
     assert resp.status_code == 400

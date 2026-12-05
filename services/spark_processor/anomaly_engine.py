@@ -26,7 +26,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
-SEVERITY_ORDER: dict[str, int] = {"normal": 0, "info": 0, "warning": 1, "critical": 2}
+SEVERITY_ORDER: dict[str, int] = {"normal": 0, "info": 0, "warning": 1}
 DOMAIN_LABELS_TR: dict[str, str] = {
     "traffic": "Trafik",
     "weather": "Hava Durumu",
@@ -103,10 +103,14 @@ class AnomalyEngine:
 
         self.active_incidents: dict[str, dict[str, Any]] = {}
         self.resolved_history: deque[dict[str, Any]] = deque(maxlen=MAX_RESOLVED_HISTORY)
+        self._active_test_id: str | None = None
+        self._active_test_started_epoch: float | None = None
 
     def reset(self) -> None:
         self.active_incidents.clear()
         self.resolved_history.clear()
+        self._active_test_id = None
+        self._active_test_started_epoch = None
 
     def _sort_resolved_history(self) -> None:
         """Keep resolved incidents ordered newest-resolved-first (stable on ties)."""
@@ -149,6 +153,7 @@ class AnomalyEngine:
                         if inc.get("is_grouped") or inc.get("district_id") == "london_wide":
                             continue
                         restored = dict(inc)
+                        restored["severity"] = "warning"
                         restored.setdefault("status", "active")
                         restored.setdefault("_normal_streak", 0)
                         restored.setdefault("_started_epoch", _parse_iso_epoch(str(restored.get("started_at") or restored.get("timestamp") or "")))
@@ -161,7 +166,9 @@ class AnomalyEngine:
                     if isinstance(inc, dict) and inc.get("alert_id"):
                         if inc.get("is_grouped") or inc.get("district_id") == "london_wide":
                             continue
-                        self.resolved_history.append(_public_incident(inc))
+                        item_res = _public_incident(inc)
+                        item_res["severity"] = "warning"
+                        self.resolved_history.append(item_res)
 
         if not self.active_incidents and not self.resolved_history and recent_alerts:
             for al in recent_alerts[:MAX_RESOLVED_HISTORY]:
@@ -170,6 +177,7 @@ class AnomalyEngine:
                 if al.get("is_grouped") or al.get("district_id") == "london_wide":
                     continue
                 item = _public_incident(al)
+                item["severity"] = "warning"
                 item.setdefault("status", "resolved")
                 item.setdefault("started_at", item.get("timestamp"))
                 item.setdefault("last_seen_at", item.get("timestamp"))
@@ -248,7 +256,7 @@ class AnomalyEngine:
             "domain": domain,
             "metric_label": rep.get("metric_label") or dom_label,
             "unit": unit,
-            "severity": rep["severity"],
+            "severity": "warning",
             "method": method,
             "z_score": round(float(rep.get("z_score") or 0.0), 2),
             "value": rep.get("value"),
@@ -258,7 +266,7 @@ class AnomalyEngine:
             "threshold_label": f"Eşzamanlı {count} bölgede sınır aşımı",
             "message": (
                 f"Londra genelinde {count} bölgede {dom_label.lower()} anomalisi "
-                f"({preview}{extra} — En kritik: {rep['district_name']}, {val_str} {unit})"
+                f"({preview}{extra} — En belirgin: {rep['district_name']}, {val_str} {unit})"
             ),
             "injected": any(bool(h.get("injected")) for h in hits),
             "is_grouped": True,
@@ -317,7 +325,7 @@ class AnomalyEngine:
                     "domain": "composite",
                     "metric_label": "Çoklu Altyapı Baskısı",
                     "unit": "alan",
-                    "severity": "critical",
+                    "severity": "warning",
                     "method": "Çapraz-Alan Korelasyon",
                     "z_score": _max_z(ordered),
                     "value": float(len(ordered)),
@@ -338,7 +346,7 @@ class AnomalyEngine:
             if "weather" in doms and "traffic" in doms and dom_map["traffic"].get("direction") == "low":
                 w = dom_map["weather"]
                 t = dom_map["traffic"]
-                sev = "critical" if _max_sev(["weather", "traffic"]) == "critical" else "warning"
+                sev = "warning"
                 composites[f"{did}|composite:weather_traffic"] = {
                     "district_id": did,
                     "district_name": dname,
@@ -373,7 +381,7 @@ class AnomalyEngine:
             ):
                 t = dom_map["traffic"]
                 aq = dom_map["air_quality"]
-                sev = "critical" if _max_sev(["traffic", "air_quality"]) == "critical" else "warning"
+                sev = "warning"
                 composites[f"{did}|composite:traffic_air_quality"] = {
                     "district_id": did,
                     "district_name": dname,
@@ -403,7 +411,7 @@ class AnomalyEngine:
             if "weather" in doms and "energy" in doms and dom_map["energy"].get("direction") == "high":
                 w = dom_map["weather"]
                 e = dom_map["energy"]
-                sev = "critical" if _max_sev(["weather", "energy"]) == "critical" else "warning"
+                sev = "warning"
                 composites[f"{did}|composite:weather_energy"] = {
                     "district_id": did,
                     "district_name": dname,
@@ -437,6 +445,10 @@ class AnomalyEngine:
         raw_hits: list[dict[str, Any]],
         observed_keys: set[tuple[str, str]],
         ts_iso: str,
+        *,
+        test_anomaly_active: bool = True,
+        test_duration_sec: float | None = None,
+        test_id: str | None = None,
     ) -> dict[str, Any]:
         """Process all raw threshold/Z-score hits for one micro-batch.
 
@@ -448,6 +460,31 @@ class AnomalyEngine:
         """
         now_epoch = _parse_iso_epoch(ts_iso)
 
+        test_expired = False
+        if not test_anomaly_active:
+            self._active_test_id = None
+            self._active_test_started_epoch = None
+        else:
+            has_injected_hit = any(bool(h.get("injected")) for h in raw_hits)
+            if test_id and test_id != self._active_test_id:
+                self._active_test_id = test_id
+                self._active_test_started_epoch = now_epoch if has_injected_hit else None
+            elif self._active_test_started_epoch is None and has_injected_hit:
+                self._active_test_started_epoch = now_epoch
+
+            if (
+                self._active_test_started_epoch is not None
+                and test_duration_sec is not None
+                and test_duration_sec > 0
+                and (now_epoch - self._active_test_started_epoch) >= float(test_duration_sec)
+            ):
+                test_expired = True
+                self._active_test_id = None
+                self._active_test_started_epoch = None
+
+        if not test_anomaly_active or test_expired:
+            raw_hits = [h for h in raw_hits if not h.get("injected")]
+
         # 1. Keep every affected borough as an individual incident (city-wide grouping disabled)
         candidates: dict[str, dict[str, Any]] = {}
         grouped_domains: set[str] = set()
@@ -456,6 +493,7 @@ class AnomalyEngine:
             dom = str(h["domain"])
             key = f"{h['district_id']}|{dom}"
             cand = dict(h)
+            cand["severity"] = "warning"
             cand.setdefault("is_grouped", False)
             cand.setdefault("affected_count", 1)
             cand.setdefault("affected_districts", [h["district_name"]])
@@ -560,7 +598,8 @@ class AnomalyEngine:
                 if cand.get("iqr_stats") is not None:
                     existing["iqr_stats"] = cand.get("iqr_stats")
                 existing["method"] = cand.get("method") or existing["method"]
-                existing["injected"] = bool(existing.get("injected") or cand.get("injected"))
+                # Preserve original injected flag so a pre-existing real incident is never turned into a test card
+                existing["injected"] = bool(existing.get("injected"))
 
                 new_metric_label = cand.get("metric_label") or existing.get("metric_label") or ""
                 new_unit = cand.get("unit") or existing.get("unit") or ""
@@ -607,6 +646,10 @@ class AnomalyEngine:
         # 4. Evaluate hysteresis / auto-resolution for active incidents not triggered in this batch
         keys_to_resolve: list[str] = []
         for key, inc in list(self.active_incidents.items()):
+            if (not test_anomaly_active or test_expired) and inc.get("injected"):
+                keys_to_resolve.append(key)
+                continue
+
             if key in candidates:
                 continue
 
@@ -645,8 +688,15 @@ class AnomalyEngine:
             inc["timestamp"] = ts_iso
             inc["duration_sec"] = max(1, round(now_epoch - float(inc.get("_started_epoch", now_epoch))))
             public_copy = _public_incident(inc)
-            self.resolved_history.appendleft(public_copy)
+            if not inc.get("injected"):
+                self.resolved_history.appendleft(public_copy)
             changed_alerts.append(public_copy)
+
+        if not test_anomaly_active or test_expired:
+            self.resolved_history = deque(
+                (item for item in self.resolved_history if not item.get("injected")),
+                maxlen=MAX_RESOLVED_HISTORY,
+            )
 
         self._sort_resolved_history()
 
@@ -667,8 +717,8 @@ class AnomalyEngine:
 
         alert_summary = {
             "active_total": len(active_sorted),
-            "active_critical": sum(1 for al in active_sorted if al.get("severity") == "critical"),
-            "active_warning": sum(1 for al in active_sorted if al.get("severity") != "critical"),
+            "active_critical": 0,
+            "active_warning": len(active_sorted),
             "active_composite": sum(1 for al in active_sorted if al.get("domain") == "composite"),
             "active_grouped": sum(1 for al in active_sorted if al.get("is_grouped")),
             "resolved_recent": len(feed_resolved),
@@ -679,4 +729,5 @@ class AnomalyEngine:
             "changed_alerts": changed_alerts,
             "feed_alerts": feed_alerts,
             "alert_summary": alert_summary,
+            "test_expired": test_expired,
         }
