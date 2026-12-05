@@ -7,6 +7,7 @@ purely using Quartiles and Interquartile Range (IQR = Q3 - Q1):
 - Midhinge baseline: (Q1 + Q3) / 2
 - Effective IQR: max(Q3 - Q1, min_iqr) to avoid false positives on flat windows
 - Warning fence:  value < Q1 - 1.5 * IQR  or  value > Q3 + 1.5 * IQR
+- Critical fence: value < Q1 - 3.0 * IQR  or  value > Q3 + 3.0 * IQR
 """
 
 from __future__ import annotations
@@ -15,10 +16,10 @@ import math
 from collections import defaultdict, deque
 from typing import Any
 
-WINDOW_MAXLEN = 40
+WINDOW_MAXLEN = 120
 MIN_TEMPORAL_SAMPLES = 8
 WARN_IQR_MULTIPLIER = 1.5
-REGIME_SHIFT_STREAK = 4
+CRIT_IQR_MULTIPLIER = 3.0
 MAX_STATE_KEYS = 384
 
 
@@ -41,8 +42,9 @@ def compute_iqr_bounds(
     *,
     min_iqr: float = 1.0,
     warn_multiplier: float = WARN_IQR_MULTIPLIER,
+    crit_multiplier: float = CRIT_IQR_MULTIPLIER,
 ) -> dict[str, float]:
-    """Compute Q1, Q3, IQR, midhinge, and Tukey 1.5xIQR warning fences."""
+    """Compute Q1, Q3, IQR, midhinge, and Tukey 1.5xIQR (warning) / 3.0xIQR (critical) fences."""
     s = sorted(values)
     q1 = _percentile(s, 0.25)
     q3 = _percentile(s, 0.75)
@@ -57,6 +59,8 @@ def compute_iqr_bounds(
         "midhinge": midhinge,
         "warn_low": q1 - warn_multiplier * eff_iqr,
         "warn_high": q3 + warn_multiplier * eff_iqr,
+        "crit_low": q1 - crit_multiplier * eff_iqr,
+        "crit_high": q3 + crit_multiplier * eff_iqr,
     }
 
 
@@ -69,11 +73,13 @@ class AdaptiveAnomalyDetector:
         window_maxlen: int = WINDOW_MAXLEN,
         min_temporal_samples: int = MIN_TEMPORAL_SAMPLES,
         warn_multiplier: float = WARN_IQR_MULTIPLIER,
+        crit_multiplier: float = CRIT_IQR_MULTIPLIER,
         max_state_keys: int = MAX_STATE_KEYS,
     ) -> None:
         self.window_maxlen = max(10, window_maxlen)
         self.min_temporal_samples = max(4, min_temporal_samples)
         self.warn_multiplier = warn_multiplier
+        self.crit_multiplier = max(warn_multiplier, crit_multiplier)
         self.max_state_keys = max(64, max_state_keys)
 
         self.window_history: dict[tuple[str, str], deque[float]] = defaultdict(
@@ -126,14 +132,19 @@ class AdaptiveAnomalyDetector:
         freeze_baseline: bool = False,
         min_iqr: float = 1.0,
         warn_multiplier: float | None = None,
+        crit_multiplier: float | None = None,
         direction: str = "both",
         threshold_label: str = "",
+        crit_threshold_label: str = "",
         score_mode: str = "pct",
         display_scale: float = 1.0,
+        guardrail_low: float | None = None,
+        guardrail_high: float | None = None,
+        regime_shift_batches: int | None = None,
     ) -> dict[str, Any]:
-        """Evaluate value against district's sliding-window 1.5xIQR fences.
+        """Evaluate value against district's sliding-window 1.5xIQR (warning) and 3.0xIQR (critical) fences.
 
-        Returns a unified verdict dictionary with `is_anomaly`, `severity` ("warning"),
+        Returns a unified verdict dictionary with `is_anomaly`, `severity` ("warning" | "critical"),
         `baseline_value` (midhinge), `z_score` (signed % or unit diff), and `iqr_stats`.
         """
         if key not in self.window_history and len(self.window_history) >= self.max_state_keys:
@@ -148,10 +159,13 @@ class AdaptiveAnomalyDetector:
             return self._normal_verdict(None)
 
         w_mult = self.warn_multiplier if warn_multiplier is None else warn_multiplier
+        c_mult = self.crit_multiplier if crit_multiplier is None else crit_multiplier
+        c_mult = max(w_mult, c_mult)
         bounds = compute_iqr_bounds(
             list(hist),
             min_iqr=min_iqr,
             warn_multiplier=w_mult,
+            crit_multiplier=c_mult,
         )
 
         q1 = bounds["q1"]
@@ -161,10 +175,19 @@ class AdaptiveAnomalyDetector:
         midhinge = bounds["midhinge"]
         warn_low = bounds["warn_low"]
         warn_high = bounds["warn_high"]
+        crit_low = bounds["crit_low"]
+        crit_high = bounds["crit_high"]
 
         low_warn = direction in ("low", "both") and value < warn_low
         high_warn = direction in ("high", "both") and value > warn_high
-        is_hit = low_warn or high_warn
+        guardrail_hit_low = (
+            guardrail_low is not None and direction in ("low", "both") and value <= guardrail_low
+        )
+        guardrail_hit_high = (
+            guardrail_high is not None and direction in ("high", "both") and value >= guardrail_high
+        )
+        in_guardrail = guardrail_hit_low or guardrail_hit_high
+        is_hit = low_warn or high_warn or in_guardrail
 
         if not is_hit:
             if not skip_update:
@@ -172,23 +195,32 @@ class AdaptiveAnomalyDetector:
             self.outlier_streak.pop(key, None)
             return self._normal_verdict(midhinge * display_scale)
 
-        if not skip_update:
+        low_crit = direction in ("low", "both") and value < crit_low
+        high_crit = direction in ("high", "both") and value > crit_high
+        is_crit = low_crit or high_crit
+
+        # Never absorb anomalies into the 120-sample baseline window by default.
+        # Only domains that explicitly opt in via `regime_shift_batches` (e.g. diurnal
+        # temperature shifts) smoothly append sustained, non-critical, non-guardrail
+        # warning values after the configured streak without clearing window history.
+        if (
+            regime_shift_batches is not None
+            and regime_shift_batches >= 1
+            and not skip_update
+            and not is_crit
+            and not in_guardrail
+        ):
             sign = 1 if value >= midhinge else -1
             prev_sign, prev_count = self.outlier_streak.get(key, (0, 0))
             streak = (prev_count + 1) if prev_sign == sign else 1
-            if streak >= REGIME_SHIFT_STREAK:
-                # Natural sustained regime shift (e.g. rush hour or weather front): adapt window smoothly
+            if streak >= regime_shift_batches:
                 hist.append(value)
-                if streak >= REGIME_SHIFT_STREAK + 3:
-                    hist.clear()
-                    for _ in range(self.min_temporal_samples):
-                        hist.append(value)
-                    self.outlier_streak.pop(key, None)
-                    return self._normal_verdict(value * display_scale)
             self.outlier_streak[key] = (sign, streak)
+        elif not skip_update:
+            self.outlier_streak.pop(key, None)
 
-        severity = "warning"
-        dir_label = "low" if low_warn else "high"
+        severity = "critical" if is_crit else "warning"
+        dir_label = "low" if (low_warn or guardrail_hit_low) else "high"
 
         iqr_distance = ((q1 - value) / eff_iqr) if dir_label == "low" else ((value - q3) / eff_iqr)
 
@@ -207,12 +239,18 @@ class AdaptiveAnomalyDetector:
             "effective_iqr": round(eff_iqr * scale, 2),
             "warn_low": round(warn_low * scale, 2),
             "warn_high": round(warn_high * scale, 2),
+            "crit_low": round(crit_low * scale, 2),
+            "crit_high": round(crit_high * scale, 2),
             "warn_multiplier": w_mult,
+            "crit_multiplier": c_mult,
             "iqr_multiplier": round(iqr_distance, 2),
             "direction": direction,
         }
 
-        default_label = "1.5×IQR Uyarı"
+        if is_crit:
+            resolved_label = crit_threshold_label or "3.0×IQR Kritik"
+        else:
+            resolved_label = threshold_label or "1.5×IQR Uyarı"
         return {
             "is_anomaly": True,
             "severity": severity,
@@ -221,7 +259,7 @@ class AdaptiveAnomalyDetector:
             "baseline_value": round(scaled_base, 2),
             "baseline_label": "IQR Normal Merkezi",
             "direction": dir_label,
-            "threshold_label": threshold_label or default_label,
+            "threshold_label": resolved_label,
             "iqr_stats": iqr_stats,
         }
 

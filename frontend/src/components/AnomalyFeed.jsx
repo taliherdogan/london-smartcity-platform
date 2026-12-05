@@ -180,16 +180,19 @@ function getReadableThresholdInfo(al) {
   if (al.domain === 'traffic') {
     return {
       warning: 'Q1 − 1.5×IQR altına düşerse',
+      critical: 'Q1 − 3.0×IQR altına düşerse',
     }
   }
   if (al.domain === 'air_quality') {
     return {
       warning: 'Q3 + 1.5×IQR üzerine çıkarsa',
+      critical: 'Q3 + 3.0×IQR üzerine çıkarsa',
     }
   }
   if (al.domain === 'energy') {
     return {
       warning: '1.5×IQR sınırını aşarsa',
+      critical: '3.0×IQR sınırını aşarsa',
     }
   }
   if (al.domain === 'weather') {
@@ -198,10 +201,12 @@ function getReadableThresholdInfo(al) {
     if (isWind) {
       return {
         warning: 'Q3 + 1.5×IQR üzerine çıkarsa',
+        critical: 'Q3 + 3.0×IQR üzerine çıkarsa',
       }
     }
     return {
       warning: '1.5×IQR sınırını aşarsa',
+      critical: '3.0×IQR sınırını aşarsa',
     }
   }
   if (al.domain === 'composite') {
@@ -215,7 +220,16 @@ function getReadableThresholdInfo(al) {
       return { note: 'Yoğun trafik ve yüksek hava kirliliği aynı anda' }
     }
     if (al.correlation_rule === 'weather_energy') {
-      return { note: 'Olumsuz hava ve yüksek enerji yükü aynı anda' }
+      return { note: 'Hava durumu ve enerji yükü sapması aynı anda' }
+    }
+    if (al.correlation_rule === 'weather_air_quality') {
+      return { note: 'Hava durumu sapması ve yüksek hava kirliliği aynı anda' }
+    }
+    if (al.correlation_rule === 'traffic_energy') {
+      return { note: 'Trafik yavaşlaması ve enerji yükü sapması aynı anda' }
+    }
+    if (al.correlation_rule === 'air_quality_energy') {
+      return { note: 'Yüksek hava kirliliği ve enerji yükü sapması aynı anda' }
     }
   }
   if (al.threshold_label && !String(al.threshold_label).includes('σ')) {
@@ -359,6 +373,7 @@ function useAnimatedNumber(targetValue, duration = 380) {
 const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded, onToggle }) {
   const isResolved = al.status === 'resolved'
   const isComposite = al.domain === 'composite'
+  const isCritical = !isResolved && al.severity === 'critical'
 
   const dMeta = DOMAIN_META[al.domain] || DOMAIN_META.traffic
   const DomainIcon = dMeta.icon
@@ -413,28 +428,39 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
 
   const cardClass = isResolved
     ? 'border-emerald-200/85 border-l-emerald-500 bg-gradient-to-r from-emerald-50/40 via-white to-white hover:border-emerald-300 hover:shadow-emerald-500/10'
+    : isCritical
+      ? 'anomaly-live-rose border-rose-300/90 border-l-rose-600 bg-gradient-to-r from-rose-50/45 via-white to-white hover:border-rose-400'
+      : isComposite
+        ? 'anomaly-live-indigo border-indigo-200/90 border-l-indigo-600 bg-gradient-to-r from-indigo-50/40 via-white to-white hover:border-indigo-300'
+        : 'anomaly-live-amber border-amber-200/90 border-l-amber-500 bg-gradient-to-r from-amber-50/35 via-white to-white hover:border-amber-300'
+
+  const liveBadgeClass = isCritical
+    ? 'bg-rose-50 text-rose-700 ring-rose-200/80'
     : isComposite
-      ? 'anomaly-live-indigo border-indigo-200/90 border-l-indigo-600 bg-gradient-to-r from-indigo-50/40 via-white to-white hover:border-indigo-300'
-      : 'anomaly-live-amber border-amber-200/90 border-l-amber-500 bg-gradient-to-r from-amber-50/35 via-white to-white hover:border-amber-300'
+      ? 'bg-indigo-50 text-indigo-700 ring-indigo-200/80'
+      : 'bg-amber-50 text-amber-800 ring-amber-200/80'
 
-  const liveBadgeClass = isComposite
-    ? 'bg-indigo-50 text-indigo-700 ring-indigo-200/80'
-    : 'bg-amber-50 text-amber-800 ring-amber-200/80'
-
-  const liveDotClass = isComposite ? 'bg-indigo-500' : 'bg-amber-500'
+  const liveDotClass = isCritical ? 'bg-rose-500' : isComposite ? 'bg-indigo-500' : 'bg-amber-500'
 
   const currentBoxToneClass = isResolved
     ? 'bg-white ring-emerald-200/60'
     : isValueFlashing
-      ? isComposite
-        ? 'bg-indigo-50/80 ring-indigo-300'
-        : 'bg-amber-50/80 ring-amber-300'
-      : isComposite
-        ? 'bg-white ring-indigo-200/70'
-        : 'bg-white ring-amber-200/70'
+      ? isCritical
+        ? 'bg-rose-50/80 ring-rose-300'
+        : isComposite
+          ? 'bg-indigo-50/80 ring-indigo-300'
+          : 'bg-amber-50/80 ring-amber-300'
+      : isCritical
+        ? 'bg-white ring-rose-200/70'
+        : isComposite
+          ? 'bg-white ring-indigo-200/70'
+          : 'bg-white ring-amber-200/70'
 
   const relatedDomains = Array.isArray(al.related_domains) ? al.related_domains : []
-  const affectedRoads = Array.isArray(al.affected_roads) ? al.affected_roads.filter(Boolean) : []
+  const domainMetrics = isComposite && Array.isArray(al.domain_metrics) ? al.domain_metrics : []
+  const affectedRoads = Array.isArray(al.affected_roads)
+    ? al.affected_roads.filter(Boolean)
+    : []
   const summaryText = getPlainSummary(al)
   const readableMethodText = getReadableMethodText(al)
   const thresholdInfo = getReadableThresholdInfo(al)
@@ -479,13 +505,20 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                 className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold shadow-sm ${
                   isResolved
                     ? 'bg-emerald-500 text-white shadow-emerald-500/20'
-                    : 'bg-amber-500 text-white'
+                    : isCritical
+                      ? 'bg-rose-600 text-white shadow-rose-500/25'
+                      : 'bg-amber-500 text-white'
                 }`}
               >
                 {isResolved ? (
                   <>
                     <CheckCircle2 className="anomaly-check-pop h-2.5 w-2.5" />
                     Normale Döndü
+                  </>
+                ) : isCritical ? (
+                  <>
+                    <ShieldAlert className="h-2.5 w-2.5" />
+                    Kritik
                   </>
                 ) : (
                   <>
@@ -567,14 +600,185 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
         </div>
       )}
 
-      {/* Clean Side-by-Side Comparison Box */}
-      <div
-        className={`mt-2.5 rounded-xl p-2.5 ring-1 transition-colors duration-200 ${
-          isResolved
-            ? 'bg-emerald-50/35 ring-emerald-200/60 group-hover:bg-emerald-50/55'
-            : 'bg-slate-50/90 ring-slate-200/70 group-hover:bg-slate-50'
-        }`}
-      >
+      {/* Clean Side-by-Side Comparison Box (Multi-Domain Breakdown for Composite Cards) */}
+      {isComposite && domainMetrics.length > 0 ? (
+        <div
+          className={`mt-2.5 space-y-2 rounded-xl p-2.5 ring-1 transition-colors duration-200 ${
+            isResolved
+              ? 'bg-emerald-50/35 ring-emerald-200/60 group-hover:bg-emerald-50/55'
+              : 'bg-slate-50/90 ring-slate-200/70 group-hover:bg-slate-50'
+          }`}
+        >
+          {domainMetrics.map((dm) => {
+            const dmMeta = DOMAIN_META[dm.domain] || DOMAIN_META.traffic
+            const DmIcon = dmMeta.icon
+            const dmRawUnit = dm.unit || dmMeta.unit
+            const dmIsLegacyWindMs = dm.domain === 'weather' && dmRawUnit === 'm/s'
+            const dmUnit =
+              dmRawUnit === 'AQI' || dm.domain === 'air_quality'
+                ? 'puan'
+                : dmIsLegacyWindMs
+                  ? 'km/s'
+                  : dmRawUnit
+            const dmVal = dmIsLegacyWindMs ? Number(dm.value) * 3.6 : dm.value
+            const dmHasBase = dm.baseline_value !== undefined && dm.baseline_value !== null
+            const dmBase =
+              dmHasBase && dmIsLegacyWindMs ? Number(dm.baseline_value) * 3.6 : dm.baseline_value
+            const dmComp = getComparisonInfo({
+              ...dm,
+              value: dmVal,
+              baseline_value: dmBase,
+              unit: dmUnit,
+            })
+            const DmDirIcon = dmComp.dir === 'down' ? ArrowDownRight : ArrowUpRight
+            const dmBaseLabel = getReadableBaselineLabel({ ...dm, unit: dmUnit })
+            const dmMetricLabel = getMetricDisplayName({ ...dm, unit: dmUnit })
+            const dmShowBar = dmHasBase && Number(dmVal) >= 0 && Number(dmBase) > 0
+            const dmIsCritical = !isResolved && dm.severity === 'critical'
+            const dmHasSeverity = !isResolved && (dm.severity === 'critical' || dm.severity === 'warning')
+
+            return (
+              <div
+                key={dm.domain}
+                className={`rounded-lg bg-white/90 p-2 ring-1 ${
+                  dmIsCritical ? 'ring-rose-200/90' : 'ring-slate-200/70'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] font-bold text-slate-700">
+                    <span
+                      className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded ${dmMeta.iconBox}`}
+                    >
+                      <DmIcon className="h-2.5 w-2.5" />
+                    </span>
+                    <span className="truncate">
+                      {dmMeta.label} · {dmMetricLabel}
+                    </span>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {dmHasSeverity && (
+                      <span
+                        className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-extrabold text-white ${
+                          dmIsCritical ? 'bg-rose-600' : 'bg-amber-500'
+                        }`}
+                      >
+                        {dmIsCritical ? 'Kritik' : 'Uyarı'}
+                      </span>
+                    )}
+                    <span
+                      className={`inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[9px] font-extrabold ${
+                        isResolved
+                          ? 'bg-teal-100/80 text-teal-800 ring-1 ring-teal-200/70'
+                          : dmIsCritical
+                            ? 'bg-rose-100 text-rose-700'
+                            : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      <DmDirIcon className="h-2.5 w-2.5" />
+                      {dmComp.text}
+                    </span>
+                  </div>
+                </div>
+
+                <div className={`mt-1.5 grid gap-1.5 ${dmHasBase ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                  <div
+                    className={`rounded-md bg-slate-50/90 px-2 py-1 ring-1 ${
+                      isResolved
+                        ? 'ring-emerald-200/60'
+                        : dmIsCritical
+                          ? 'ring-rose-200/80'
+                          : 'ring-amber-200/70'
+                    }`}
+                  >
+                    <div className="text-[8px] font-bold uppercase tracking-wide text-slate-400">
+                      {isResolved ? 'Olay Anı' : 'Şu An'}
+                    </div>
+                    <div className="mt-0.5 flex items-baseline gap-1">
+                      <strong
+                        className={`font-mono text-xs font-extrabold leading-none tabular-nums ${
+                          isResolved
+                            ? 'text-slate-700'
+                            : dmIsCritical
+                              ? 'text-rose-700'
+                              : 'text-amber-700'
+                        }`}
+                      >
+                        {formatCleanValue(dmVal, dm.domain)}
+                      </strong>
+                      <span className="text-[9px] font-semibold text-slate-500">{dmUnit}</span>
+                    </div>
+                  </div>
+
+                  {dmHasBase && (
+                    <div
+                      className={`rounded-md px-2 py-1 ring-1 ${
+                        isResolved
+                          ? 'bg-emerald-50/75 ring-emerald-200/80'
+                          : 'bg-white ring-slate-200/60'
+                      }`}
+                    >
+                      <div
+                        className={`truncate text-[8px] font-bold uppercase tracking-wide ${
+                          isResolved ? 'text-emerald-600/90' : 'text-slate-400'
+                        }`}
+                      >
+                        {dmBaseLabel}
+                      </div>
+                      <div className="mt-0.5 flex items-baseline gap-1">
+                        <strong
+                          className={`font-mono text-xs font-bold leading-none tabular-nums ${
+                            isResolved ? 'text-emerald-700' : 'text-slate-600'
+                          }`}
+                        >
+                          {formatCleanValue(dmBase, dm.domain)}
+                        </strong>
+                        <span
+                          className={`text-[9px] font-semibold ${
+                            isResolved ? 'text-emerald-600/80' : 'text-slate-400'
+                          }`}
+                        >
+                          {dmUnit}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {dmShowBar && (
+                  <div className="mt-1.5">
+                    <div className="relative h-1.5 w-full rounded-full bg-slate-200/80">
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-500 ease-out ${
+                          isResolved
+                            ? 'bg-gradient-to-r from-emerald-400 to-teal-500'
+                            : dmIsCritical
+                              ? 'bg-gradient-to-r from-rose-500 to-red-600'
+                              : 'bg-gradient-to-r from-amber-500 to-orange-500'
+                        }`}
+                        style={{ width: `${dmComp.fillPct}%` }}
+                      />
+                      <div
+                        className={`absolute -top-0.5 h-2.5 w-0.5 rounded-full ${
+                          isResolved ? 'bg-emerald-700' : 'bg-slate-800'
+                        }`}
+                        style={{ left: `${dmComp.basePct}%` }}
+                        title={`${dmBaseLabel}: ${formatCleanValue(dmBase, dm.domain)} ${dmUnit}`}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      ) : (
+        <div
+          className={`mt-2.5 rounded-xl p-2.5 ring-1 transition-colors duration-200 ${
+            isResolved
+              ? 'bg-emerald-50/35 ring-emerald-200/60 group-hover:bg-emerald-50/55'
+              : 'bg-slate-50/90 ring-slate-200/70 group-hover:bg-slate-50'
+          }`}
+        >
         {/* Metric Context Header + Prominent Delta Badge */}
         <div className="flex items-center justify-between gap-2">
           <span className="truncate text-[10px] font-bold text-slate-500">
@@ -584,9 +788,11 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
             className={`inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-extrabold transition-all duration-300 ${
               isResolved
                 ? 'bg-teal-100/80 text-teal-800 ring-1 ring-teal-200/70'
-                : isComposite
-                  ? 'bg-indigo-100 text-indigo-700'
-                  : 'bg-amber-100 text-amber-800'
+                : isCritical
+                  ? 'bg-rose-100 text-rose-700'
+                  : isComposite
+                    ? 'bg-indigo-100 text-indigo-700'
+                    : 'bg-amber-100 text-amber-800'
             }`}
           >
             <DirIcon
@@ -620,9 +826,11 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                 } ${
                   isResolved
                     ? 'text-slate-700'
-                    : isComposite
-                      ? 'text-indigo-700'
-                      : 'text-amber-700'
+                    : isCritical
+                      ? 'text-rose-700'
+                      : isComposite
+                        ? 'text-indigo-700'
+                        : 'text-amber-700'
                 }`}
               >
                 {formattedMeasured}
@@ -675,9 +883,11 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                 className={`relative h-full overflow-hidden rounded-full transition-[width] duration-500 ease-out ${
                   isResolved
                     ? 'anomaly-bar-grow bg-gradient-to-r from-emerald-400 to-teal-500'
-                    : isComposite
-                      ? 'bg-gradient-to-r from-indigo-500 to-blue-500'
-                      : 'bg-gradient-to-r from-amber-500 to-orange-500'
+                    : isCritical
+                      ? 'bg-gradient-to-r from-rose-500 to-red-600'
+                      : isComposite
+                        ? 'bg-gradient-to-r from-indigo-500 to-blue-500'
+                        : 'bg-gradient-to-r from-amber-500 to-orange-500'
                 }`}
                 style={{ width: `${comp.fillPct}%` }}
               >
@@ -729,7 +939,8 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
             </div>
           </div>
         )}
-      </div>
+        </div>
+      )}
 
       {/* Simple Human-Readable Footer */}
       <div className="mt-2 flex items-center justify-between gap-2">
@@ -841,6 +1052,23 @@ const AnomalyCard = memo(function AnomalyCard({ al, alertKey, nowMs, isExpanded,
                           : `${formatCleanValue(al.iqr_stats.warn_low, al.domain)} – ${formatCleanValue(al.iqr_stats.warn_high, al.domain)} ${unit}`}
                     </span>
                   </div>
+                  {(al.iqr_stats.crit_low != null || al.iqr_stats.crit_high != null) && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1 text-slate-500">
+                        <span className="rounded bg-rose-100 px-1 py-0.5 text-[9px] font-bold text-rose-700">
+                          Kritik
+                        </span>
+                        <span>3.0×IQR:</span>
+                      </span>
+                      <span className="font-mono font-bold text-rose-700">
+                        {al.iqr_stats.direction === 'low'
+                          ? `< ${formatCleanValue(al.iqr_stats.crit_low, al.domain)} ${unit}`
+                          : al.iqr_stats.direction === 'high'
+                            ? `> ${formatCleanValue(al.iqr_stats.crit_high, al.domain)} ${unit}`
+                            : `${formatCleanValue(al.iqr_stats.crit_low, al.domain)} – ${formatCleanValue(al.iqr_stats.crit_high, al.domain)} ${unit}`}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -904,13 +1132,14 @@ function AnomalyFeed({
   const { activeList, resolvedList } = useMemo(() => {
     const active = []
     const resolved = []
-    let total = 0
     for (const al of alerts) {
-      if (total >= 30) break
       if (al.is_grouped || al.district_id === 'london_wide') continue
-      if (al.status === 'resolved') resolved.push(al)
-      else active.push(al)
-      total += 1
+      if (al.status === 'resolved') {
+        if (resolved.length < 30) resolved.push(al)
+      } else {
+        if (active.length < 30) active.push(al)
+      }
+      if (active.length >= 30 && resolved.length >= 30) break
     }
 
     const nextActiveKeys = new Set(active.map(getAlertKey))
@@ -965,17 +1194,27 @@ function AnomalyFeed({
   }, [tabAlerts, domainFilter])
 
   const activeCount = activeList.length
+  const activeCriticalCount = activeList.filter((al) => al.severity === 'critical').length
   const hasActiveAny = activeCount > 0
+  const hasActiveCritical = activeCriticalCount > 0
 
-  const topBarClass = hasActiveAny
-    ? 'bg-gradient-to-r from-amber-500 via-orange-500 to-amber-400'
-    : 'bg-gradient-to-r from-emerald-500 via-teal-400 to-cyan-400'
+  const topBarClass = hasActiveCritical
+    ? 'bg-gradient-to-r from-rose-600 via-red-500 to-amber-500'
+    : hasActiveAny
+      ? 'bg-gradient-to-r from-amber-500 via-orange-500 to-amber-400'
+      : 'bg-gradient-to-r from-emerald-500 via-teal-400 to-cyan-400'
 
-  const headerIconClass = hasActiveAny
-    ? 'bg-gradient-to-br from-amber-500 to-orange-600 shadow-amber-500/25'
-    : 'bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-500/25'
+  const headerIconClass = hasActiveCritical
+    ? 'bg-gradient-to-br from-rose-600 to-red-600 shadow-rose-500/25'
+    : hasActiveAny
+      ? 'bg-gradient-to-br from-amber-500 to-orange-600 shadow-amber-500/25'
+      : 'bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-500/25'
 
-  const dotBgClass = hasActiveAny ? 'bg-amber-500' : 'bg-emerald-500'
+  const dotBgClass = hasActiveCritical
+    ? 'bg-rose-500'
+    : hasActiveAny
+      ? 'bg-amber-500'
+      : 'bg-emerald-500'
 
   const handleTabChange = (nextMode) => {
     setViewMode(nextMode)
@@ -1020,7 +1259,9 @@ function AnomalyFeed({
             </h3>
             <p className="truncate text-[11px] font-medium text-slate-500">
               {hasActiveAny
-                ? `${activeCount} olay şu an devam ediyor`
+                ? hasActiveCritical
+                  ? `${activeCount} olay devam ediyor (${activeCriticalCount} kritik)`
+                  : `${activeCount} olay şu an devam ediyor`
                 : 'Şu an Londra genelinde her şey normal'}
             </p>
           </div>
@@ -1085,14 +1326,18 @@ function AnomalyFeed({
               <span>
                 <strong className="text-slate-800">Çeyrekler Açıklığı (IQR) Tespiti:</strong>{' '}
                 Her ilçe için geçmiş verilerden Q1 (%25), Q3 (%75) ve IQR = Q3 − Q1 hesaplanır.
-                Değer <strong>1.5×IQR</strong> sınırını aşarsa Uyarı (Sarı) alarmı oluşturulur.
+                Değer <strong>1.5×IQR</strong> sınırını aşarsa{' '}
+                <strong className="text-amber-700">Uyarı (Sarı)</strong>,{' '}
+                <strong>3.0×IQR</strong> sınırını aşarsa{' '}
+                <strong className="text-rose-700">Kritik (Kırmızı)</strong> alarmı oluşturulur.
               </span>
             </li>
             <li className="flex items-start gap-1.5">
               <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
               <span>
                 <strong className="text-slate-800">Normale Dönenler:</strong> Sorun bittiğinde olay
-                otomatik kapanır; Devam Eden + Normale Dönenler akışı toplam 30 kayıtla sınırlıdır.
+                otomatik kapanır; Devam Eden (en fazla 30) ve Normale Dönenler (en fazla 30) ayrı
+                olarak listelenir.
               </span>
             </li>
             <li className="flex items-start gap-1.5">

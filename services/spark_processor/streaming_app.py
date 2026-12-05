@@ -80,7 +80,7 @@ REDIS_STATE_SNAPSHOT_KEY = "smartcity:spark:state"
 RESET_STATE_ON_START = os.getenv("RESET_STATE_ON_START", "false").lower() in ("1", "true", "yes")
 
 LONDON_ENERGY_SHARE = 0.135
-SEVERITY_ORDER = {"normal": 0, "warning": 1}
+SEVERITY_ORDER = {"normal": 0, "warning": 1, "critical": 2}
 VALID_DOMAINS = {"traffic", "weather", "air_quality", "energy"}
 MAX_STATE_KEYS = 320
 
@@ -478,21 +478,39 @@ def _format_statistical_message(
     method: str,
     affected_roads: list[str] | None = None,
     unit: str = "%",
-    comparison_phrase: str = "IQR normaline kıyasla",
+    comparison_phrase: str = "normal seviyenin",
+    district_name: str = "",
 ) -> str:
     _ = method
+    _ = comparison_phrase
     if unit == "°C":
         diff_txt = f"{abs(delta_score):.1f} °C"
     else:
         diff_txt = f"%{round(abs(delta_score))}"
 
+    dname = district_name.strip()
     if domain == "traffic" and delta_score < 0:
         roads = [r for r in (affected_roads or []) if r]
+        if dname and roads:
+            return f"{dname} ({', '.join(roads[:2])}) bölgesinde ortalama trafik hızı normalin {diff_txt} altına düştü"
+        if dname:
+            return f"{dname} bölgesinde ortalama trafik hızı normalin {diff_txt} altına düştü"
         prefix = f"{', '.join(roads[:2])} hattında " if roads else ""
-        return f"{prefix}{metric_label} {comparison_phrase} {diff_txt} daha yavaş"
+        return f"{prefix}Ortalama trafik hızı normalin {diff_txt} altına düştü"
+
+    area_prefix = f"{dname} bölgesinde " if dname else ""
+    if domain == "air_quality":
+        noun = "hava kirliliği" if dname else "Hava kirliliği"
+        return f"{area_prefix}{noun} normal seviyenin {diff_txt} üzerine çıktı"
+    if domain == "energy":
+        noun = "enerji yükü" if dname else "Enerji yükü"
+        if delta_score > 0:
+            return f"{area_prefix}{noun} normal seviyenin {diff_txt} üzerine çıktı"
+        return f"{area_prefix}{noun} normal seviyenin {diff_txt} altına düştü"
+    lbl = metric_label.lower() if dname else metric_label
     if delta_score > 0:
-        return f"{metric_label} {comparison_phrase} {diff_txt} daha yüksek"
-    return f"{metric_label} {comparison_phrase} {diff_txt} daha düşük"
+        return f"{area_prefix}{lbl} normalin {diff_txt} üzerine çıktı"
+    return f"{area_prefix}{lbl} normalin {diff_txt} altına düştü"
 
 
 def evaluate_statistical_anomaly(
@@ -507,9 +525,10 @@ def evaluate_statistical_anomaly(
 ) -> dict[str, Any] | None:
     """Evaluate a district-domain observation via Interquartile Range (IQR — Tukey Fences)."""
     _ = spatial_peers
-    _ = district_meta
+    dname = str((district_meta or {}).get("district_name") or "").strip()
     if domain == "traffic":
         has_tfl_disruption = float(secondary.get("district_disruptions") or 0.0) >= 1.0
+        free_flow = float((district_meta or {}).get("free_flow_kmh") or 32.0)
         verdict = STATISTICAL_DETECTOR.evaluate_iqr(
             (district_id, "traffic"),
             avg_val,
@@ -518,6 +537,8 @@ def evaluate_statistical_anomaly(
             min_iqr=2.0,
             direction="low",
             threshold_label="Q1 − 1.5×IQR Uyarı",
+            crit_threshold_label="Q1 − 3.0×IQR Kritik",
+            guardrail_low=min(15.0, round(free_flow * 0.45, 1)),
         )
         if not verdict["is_anomaly"]:
             return None
@@ -534,6 +555,7 @@ def evaluate_statistical_anomaly(
                 str(verdict["method"]),
                 roads,
                 comparison_phrase="normal hıza kıyasla",
+                district_name=dname,
             ),
         }
 
@@ -545,6 +567,8 @@ def evaluate_statistical_anomaly(
             min_iqr=6.0,
             direction="high",
             threshold_label="Q3 + 1.5×IQR Uyarı",
+            crit_threshold_label="Q3 + 3.0×IQR Kritik",
+            guardrail_high=100.0,
         )
         if not verdict["is_anomaly"]:
             return None
@@ -554,7 +578,11 @@ def evaluate_statistical_anomaly(
             "unit": "puan",
             "value": round(avg_val, 1),
             "message": _format_statistical_message(
-                "air_quality", "Hava Kalitesi", float(verdict["z_score"]), str(verdict["method"])
+                "air_quality",
+                "Hava Kalitesi",
+                float(verdict["z_score"]),
+                str(verdict["method"]),
+                district_name=dname,
             ),
         }
 
@@ -568,7 +596,11 @@ def evaluate_statistical_anomaly(
             min_iqr=1.5,
             direction="both",
             threshold_label="1.5×IQR Uyarı",
+            crit_threshold_label="3.0×IQR Kritik",
             score_mode="abs",
+            guardrail_low=0.0,
+            guardrail_high=30.0,
+            regime_shift_batches=150,
         )
 
         wind_verdict = STATISTICAL_DETECTOR.evaluate_iqr(
@@ -578,7 +610,9 @@ def evaluate_statistical_anomaly(
             min_iqr=2.0,
             direction="high",
             threshold_label="Q3 + 1.5×IQR Uyarı",
+            crit_threshold_label="Q3 + 3.0×IQR Kritik",
             display_scale=3.6,
+            guardrail_high=14.0,
         )
 
         candidates = []
@@ -604,6 +638,7 @@ def evaluate_statistical_anomaly(
                 float(chosen["z_score"]),
                 str(chosen["method"]),
                 unit=("°C" if unit == "°C" else "%"),
+                district_name=dname,
             ),
         }
 
@@ -617,6 +652,9 @@ def evaluate_statistical_anomaly(
             min_iqr=min_iqr_mw,
             direction="both",
             threshold_label="1.5×IQR Uyarı",
+            crit_threshold_label="3.0×IQR Kritik",
+            guardrail_low=round(ref_mw * 0.72, 2),
+            guardrail_high=round(ref_mw * 1.28, 2),
         )
         if not verdict["is_anomaly"]:
             return None
@@ -626,7 +664,11 @@ def evaluate_statistical_anomaly(
             "unit": "MW",
             "value": round(avg_val),
             "message": _format_statistical_message(
-                "energy", "Enerji Yükü", float(verdict["z_score"]), str(verdict["method"])
+                "energy",
+                "Enerji Yükü",
+                float(verdict["z_score"]),
+                str(verdict["method"]),
+                district_name=dname,
             ),
         }
 
@@ -765,7 +807,7 @@ def main() -> None:
                     if r.llen(REDIS_ALERTS_KEY) == 0 and db_state.get("recent_alerts"):
                         for al in reversed(db_state["recent_alerts"]):
                             pipe_restore.lpush(REDIS_ALERTS_KEY, json.dumps(al))
-                        pipe_restore.ltrim(REDIS_ALERTS_KEY, 0, 29)
+                        pipe_restore.ltrim(REDIS_ALERTS_KEY, 0, 59)
                     if r.llen(REDIS_TIMESERIES_KEY) == 0 and db_state.get("timeseries"):
                         for pt in db_state["timeseries"][-60:]:
                             pipe_restore.rpush(REDIS_TIMESERIES_KEY, json.dumps(pt))
@@ -942,6 +984,8 @@ def main() -> None:
             test_anomaly_active = False
             test_duration_sec: float | None = None
             test_id: str | None = None
+            test_traffic_roads: list[str] = []
+            test_aq_pollutant: str | None = None
             try:
                 raw_anom = r.get(REDIS_ANOMALY_KEY)
                 if raw_anom:
@@ -952,10 +996,21 @@ def main() -> None:
                             test_duration_sec = float(parsed_anom["duration_sec"])
                         if parsed_anom.get("test_id"):
                             test_id = str(parsed_anom["test_id"])
+                        for fac in parsed_anom.get("factors") or []:
+                            if not isinstance(fac, dict):
+                                continue
+                            if fac.get("domain") == "traffic" and isinstance(fac.get("roads"), list):
+                                test_traffic_roads = [
+                                    str(rn).strip() for rn in fac["roads"] if str(rn).strip()
+                                ]
+                            elif fac.get("domain") == "air_quality" and fac.get("pollutant"):
+                                test_aq_pollutant = str(fac["pollutant"]).strip()
             except Exception:
                 test_anomaly_active = False
                 test_duration_sec = None
                 test_id = None
+                test_traffic_roads = []
+                test_aq_pollutant = None
 
             for row in district_rows:
                 did = row["district_id"]
@@ -992,11 +1047,13 @@ def main() -> None:
 
                 avg_wind = float(row["avg_wind_speed_ms"] or 0.0)
                 is_injected = bool(row["has_injected"])
-                affected_roads = (
-                    _get_affected_roads(dmeta_row, live_corridor_statuses)
-                    if dom == "traffic"
-                    else []
-                )
+                if dom == "traffic":
+                    if is_injected:
+                        affected_roads = list(test_traffic_roads)
+                    else:
+                        affected_roads = _get_affected_roads(dmeta_row, live_corridor_statuses)
+                else:
+                    affected_roads = []
                 avg_expected_mw = float(_row_field(row, "avg_expected_load_mw") or 0.0)
                 avg_london_mw = float(_row_field(row, "avg_london_total_mw") or 0.0)
                 if dom == "energy" and avg_expected_mw > 0.0:
@@ -1035,6 +1092,18 @@ def main() -> None:
                     if SEVERITY_ORDER.get(severity, 0) > SEVERITY_ORDER.get(prev_sev, 0):
                         districts_map[did]["status"] = severity
 
+                    msg_text = str(stat_hit["message"])
+                    if dom == "air_quality" and is_injected and test_aq_pollutant:
+                        pollutant_labels = {
+                            "pm2_5": "PM2.5",
+                            "pm10": "PM10",
+                            "no2": "NO₂",
+                            "ozone": "Ozon",
+                        }
+                        p_label = pollutant_labels.get(test_aq_pollutant)
+                        if p_label:
+                            msg_text = f"{msg_text} ({p_label} baskın)"
+
                     raw_hits.append(
                         {
                             "district_id": did,
@@ -1051,7 +1120,7 @@ def main() -> None:
                             "direction": stat_hit["direction"],
                             "threshold_label": stat_hit["threshold_label"],
                             "iqr_stats": stat_hit.get("iqr_stats"),
-                            "message": stat_hit["message"],
+                            "message": msg_text,
                             "affected_roads": affected_roads,
                             "injected": is_injected,
                         }
@@ -1143,7 +1212,7 @@ def main() -> None:
                 pipe.delete(REDIS_ALERTS_KEY)
                 for al in feed_alerts:
                     pipe.rpush(REDIS_ALERTS_KEY, json.dumps(al))
-                pipe.ltrim(REDIS_ALERTS_KEY, 0, 29)
+                pipe.ltrim(REDIS_ALERTS_KEY, 0, 59)
 
                 pipe.set(
                     REDIS_INFRA_SPARK_KEY,

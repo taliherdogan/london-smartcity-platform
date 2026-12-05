@@ -283,6 +283,7 @@ def _match_injected_factor(
                     "severity": str(f.get("severity") or default_sev),
                     "subtype": str(f.get("subtype") or "default"),
                     "value": parsed_val,
+                    "pollutant": str(f.get("pollutant") or "") or None,
                 }
         return None
 
@@ -320,6 +321,7 @@ def build_event(
     injected_severity = str(matched_factor["severity"]) if matched_factor else "critical"
     injected_subtype = str(matched_factor["subtype"]) if matched_factor else "default"
     injected_value: float | None = matched_factor.get("value") if matched_factor else None
+    injected_pollutant: str | None = matched_factor.get("pollutant") if matched_factor else None
 
     if domain == "traffic":
         tfl_mult, dist_disrupted = tfl_cache.get(did, (1.0, 0))
@@ -437,8 +439,17 @@ def build_event(
             if injected_value is not None:
                 aqi = max(1.0, min(500.0, injected_value))
                 scale_f = max(1.0, aqi / max(base_aqi, 15.0))
-                pm25 = max(pm25 * scale_f, aqi * 0.45)
-                pm10 = max(pm10 * scale_f, aqi * 0.9)
+                if injected_pollutant == "pm2_5":
+                    pm25 = max(pm25 * scale_f * 1.35, aqi * 0.65)
+                elif injected_pollutant == "pm10":
+                    pm10 = max(pm10 * scale_f * 1.35, aqi * 1.25)
+                elif injected_pollutant == "no2":
+                    no2 = max(no2 * scale_f * 1.5, aqi * 1.8)
+                elif injected_pollutant == "ozone":
+                    ozone = max(ozone * scale_f * 1.4, aqi * 1.15)
+                else:
+                    pm25 = max(pm25 * scale_f, aqi * 0.45)
+                    pm10 = max(pm10 * scale_f, aqi * 0.9)
             elif injected_severity == "warning":
                 aqi = base_aqi + random.uniform(11.0, 15.0)
                 pm25 = max(pm25 * 1.45, 28.0)

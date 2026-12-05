@@ -70,16 +70,22 @@ def test_iqr_warmup_fences_and_severity_grading() -> None:
     assert res_ok["is_anomaly"] is False
     assert res_ok["baseline_value"] is not None and 27.0 <= res_ok["baseline_value"] <= 31.0
 
-    # Sharp drop below Q1 - 1.5*IQR should trigger warning anomaly without polluting window history
-    res_warn = streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(key, 8.0, min_iqr=2.0, direction="low")
+    # Moderate drop between 1.5xIQR and 3.0xIQR should trigger warning
+    res_warn = streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(key, 23.0, min_iqr=2.0, direction="low")
     assert res_warn["is_anomaly"] is True
     assert res_warn["severity"] == "warning"
     assert res_warn["method"] == "Çeyrekler Açıklığı (IQR)"
     assert res_warn["iqr_stats"] is not None
     assert res_warn["iqr_stats"]["q3"] > res_warn["iqr_stats"]["q1"]
-    assert res_warn["iqr_stats"]["iqr_multiplier"] >= 1.5
-    assert "crit_low" not in res_warn["iqr_stats"]
-    assert "crit_high" not in res_warn["iqr_stats"]
+    assert 1.5 <= res_warn["iqr_stats"]["iqr_multiplier"] < 3.0
+    assert res_warn["iqr_stats"]["crit_low"] < res_warn["iqr_stats"]["warn_low"]
+    assert res_warn["iqr_stats"]["crit_high"] > res_warn["iqr_stats"]["warn_high"]
+
+    # Sharp drop below Q1 - 3.0*IQR should trigger critical anomaly without polluting window history
+    res_crit = streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(key, 8.0, min_iqr=2.0, direction="low")
+    assert res_crit["is_anomaly"] is True
+    assert res_crit["severity"] == "critical"
+    assert res_crit["iqr_stats"]["iqr_multiplier"] >= 3.0
     assert 8.0 not in streaming_app.WINDOW_HISTORY[key]
 
 
@@ -94,7 +100,7 @@ def test_iqr_adapts_on_sustained_regime_shift_but_not_injected() -> None:
             key, 110.0, is_injected=True, min_iqr=6.0, direction="high"
         )
         assert res_inj["is_anomaly"] is True
-        assert res_inj["severity"] == "warning"
+        assert res_inj["severity"] == "critical"
     assert all(v == 40.0 for v in streaming_app.WINDOW_HISTORY[key])
 
     # Real sustained regime shift (40 -> 55 AQI, > Q3 + 1.5*6 = 49) should adapt and stop spamming
@@ -154,9 +160,9 @@ def test_iqr_traffic_thresholds_and_zero_iqr_floor_protection() -> None:
     assert res_warn["method"] == "Çeyrekler Açıklığı (IQR)"
     assert res_warn["baseline_label"] == "IQR Normal Merkezi"
     assert res_warn["iqr_stats"]["warn_low"] == pytest.approx(22.0)
-    assert "crit_low" not in res_warn["iqr_stats"]
+    assert res_warn["iqr_stats"]["crit_low"] == pytest.approx(19.0)
 
-    # Far below 1.5x IQR (15.0 km/h) -> still Warning (no critical level)
+    # Below 3.0x IQR (15.0 km/h < 19.0) -> Critical
     res_deep = streaming_app.evaluate_statistical_anomaly(
         domain="traffic",
         district_id="ealing",
@@ -167,9 +173,10 @@ def test_iqr_traffic_thresholds_and_zero_iqr_floor_protection() -> None:
         is_injected=True,
     )
     assert res_deep is not None
-    assert res_deep["severity"] == "warning"
+    assert res_deep["severity"] == "critical"
+    assert res_deep["threshold_label"] == "Q1 − 3.0×IQR Kritik"
     assert res_deep["direction"] == "low"
-    assert "normal hıza kıyasla" in res_deep["message"]
+    assert "altına düştü" in res_deep["message"]
 
 
 def test_iqr_energy_and_weather_detection() -> None:
@@ -187,7 +194,7 @@ def test_iqr_energy_and_weather_detection() -> None:
         is_injected=False,
     )
     assert res is not None
-    assert res["severity"] == "warning"
+    assert res["severity"] == "critical"
     assert res["direction"] == "high"
     assert res["method"] == "Çeyrekler Açıklığı (IQR)"
     assert res["baseline_label"] == "IQR Normal Merkezi"
@@ -228,7 +235,7 @@ def test_iqr_energy_and_weather_detection() -> None:
     assert res_wind is not None
     assert res_wind["metric_label"] == "Rüzgar Hızı"
     assert res_wind["unit"] == "km/s"
-    assert res_wind["severity"] == "warning"
+    assert res_wind["severity"] == "critical"
     assert res_wind["iqr_stats"]["q1"] == pytest.approx(14.4)
 
 
@@ -390,7 +397,69 @@ def test_tfl_disruption_freezes_iqr_window_across_sustained_delays() -> None:
             is_injected=False,
         )
         assert res_sustained is not None
-        assert res_sustained["severity"] == "warning"
+        assert res_sustained["severity"] == "critical"
         assert "A10, North Circular (A406) hattında" in res_sustained["message"]
     # Window must NOT have been polluted during active disruption
     assert all(v == 24.5 for v in streaming_app.WINDOW_HISTORY[("haringey", "traffic")])
+
+
+def test_sustained_critical_and_guardrail_anomalies_never_auto_normalize() -> None:
+    # Warm up all 4 domains with healthy baselines
+    for _ in range(10):
+        streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(("camden", "air_quality"), 35.0, min_iqr=6.0, direction="high")
+        streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(("camden", "weather"), 14.0, min_iqr=1.5, direction="both")
+        streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(("camden", "weather_wind"), 4.0, min_iqr=2.0, direction="high")
+        streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(("camden", "energy"), 200.0, min_iqr=12.0, direction="both")
+        streaming_app.STATISTICAL_DETECTOR.evaluate_iqr(("camden", "traffic"), 28.0, min_iqr=2.0, direction="low")
+
+    # Feed 15 consecutive batches (~30s) of sustained real crises (is_injected=False, no TfL flag)
+    for _ in range(15):
+        aq = streaming_app.evaluate_statistical_anomaly(
+            domain="air_quality",
+            district_id="camden",
+            avg_val=135.0,
+            secondary={},
+            district_meta={},
+            spatial_peers={},
+            is_injected=False,
+        )
+        assert aq is not None and aq["severity"] == "critical"
+
+        wx = streaming_app.evaluate_statistical_anomaly(
+            domain="weather",
+            district_id="camden",
+            avg_val=34.0,
+            secondary={"wind_speed_ms": 4.0},
+            district_meta={},
+            spatial_peers={},
+            is_injected=False,
+        )
+        assert wx is not None and wx["severity"] == "critical"
+
+        en = streaming_app.evaluate_statistical_anomaly(
+            domain="energy",
+            district_id="camden",
+            avg_val=310.0,
+            secondary={"expected_load_mw": 200.0},
+            district_meta={},
+            spatial_peers={},
+            is_injected=False,
+        )
+        assert en is not None and en["severity"] == "critical"
+
+        tr = streaming_app.evaluate_statistical_anomaly(
+            domain="traffic",
+            district_id="camden",
+            avg_val=11.0,
+            secondary={"district_disruptions": 0.0},
+            district_meta={"free_flow_kmh": 32.0},
+            spatial_peers={},
+            is_injected=False,
+        )
+        assert tr is not None and tr["severity"] == "critical"
+
+    # Baselines must remain unpolluted
+    assert all(v == 35.0 for v in streaming_app.WINDOW_HISTORY[("camden", "air_quality")])
+    assert all(v == 14.0 for v in streaming_app.WINDOW_HISTORY[("camden", "weather")])
+    assert all(v == 200.0 for v in streaming_app.WINDOW_HISTORY[("camden", "energy")])
+    assert all(v == 28.0 for v in streaming_app.WINDOW_HISTORY[("camden", "traffic")])

@@ -344,11 +344,16 @@ VALID_FACTOR_SUBTYPES: dict[str, tuple[str, ...]] = {
 }
 
 
+VALID_POLLUTANTS = ("auto", "pm2_5", "pm10", "no2", "ozone")
+
+
 class AnomalyFactor(BaseModel):
     domain: str = Field(..., pattern="^(traffic|weather|air_quality|energy)$")
     severity: str | None = Field(default=None, pattern="^(warning|critical)$")
     subtype: str = Field(default="default", pattern="^(default|low|high|wind|heat|cold)$")
     value: float | None = Field(default=None, description="Optional explicit metric value to inject")
+    roads: list[str] | None = Field(default=None, description="Optional TfL corridor names for traffic")
+    pollutant: str | None = Field(default=None, pattern="^(auto|pm2_5|pm10|no2|ozone)$")
 
 
 class AnomalyRequest(BaseModel):
@@ -571,6 +576,12 @@ async def trigger_anomaly(req: AnomalyRequest) -> dict[str, Any]:
                         detail=f"Invalid non-finite value for domain '{f.domain}'",
                     )
                 factor_entry["value"] = val
+            if f.domain == "traffic" and f.roads:
+                clean_roads = list(dict.fromkeys(r_name.strip() for r_name in f.roads if r_name and r_name.strip()))[:6]
+                if clean_roads:
+                    factor_entry["roads"] = clean_roads
+            if f.domain == "air_quality" and f.pollutant and f.pollutant != "auto":
+                factor_entry["pollutant"] = f.pollutant
             normalized_factors.append(factor_entry)
     elif req.domains:
         for dom in req.domains:
@@ -673,6 +684,7 @@ async def list_districts() -> dict[str, Any]:
                 "district_name": d["district_name"],
                 "zone_type": d.get("zone_type", "urban"),
                 "free_flow_kmh": d.get("free_flow_kmh"),
+                "tfl_corridors": d.get("tfl_corridors", []),
             }
             for d in districts
         ],

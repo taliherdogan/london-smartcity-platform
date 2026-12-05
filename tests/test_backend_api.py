@@ -315,15 +315,24 @@ def test_custom_value_anomaly_injection_api_and_producer(fake_redis: _FakeAsyncR
             "duration_sec": 20,
             "severity": "warning",
             "factors": [
-                {"domain": "traffic", "severity": "warning", "subtype": "low", "value": 8.0},
+                {
+                    "domain": "traffic",
+                    "severity": "warning",
+                    "subtype": "low",
+                    "value": 8.0,
+                    "roads": ["Inner Ring", "City Route"],
+                },
                 {"domain": "weather", "severity": "warning", "subtype": "wind", "value": 72.0},
+                {"domain": "air_quality", "severity": "warning", "subtype": "high", "value": 150.0, "pollutant": "no2"},
             ],
         },
     )
     assert resp.status_code == 200
     payload = resp.json()["anomaly"]
     assert payload["factors"][0]["value"] == 8.0
+    assert payload["factors"][0]["roads"] == ["Inner Ring", "City Route"]
     assert payload["factors"][1]["value"] == 72.0
+    assert payload["factors"][2]["pollutant"] == "no2"
 
     sys.path.insert(0, str(ROOT / "services" / "generator"))
     import producer as gen_producer
